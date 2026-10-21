@@ -32,7 +32,7 @@ cmp word [0x1000], 0x55aa   ; small store
 jnz error
 
 ; jump to kernel
-jmp 0:0x1002
+jmp 0:0x1006
 
 
 jmp $

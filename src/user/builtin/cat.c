@@ -17,14 +17,17 @@ static char buf[BUFLEN];
 
 int cmd_cat(int argc, char **argv, char **envp) {
     (void)envp;
-    if (argc < 2) {
-        return EOF;
-    }
 
-    int fd = open((char *)argv[1], O_RDONLY, 0);
-    if (fd < 0) {
-        printf("file %s not exists.\n", argv[1]);
-        return fd;
+    // no argument: filter stdin, which is what a pipeline needs
+    int fd;
+    if (argc < 2) {
+        fd = 0;
+    } else {
+        fd = open((char *)argv[1], O_RDONLY, 0);
+        if (fd < 0) {
+            printf("file %s not exists.\n", argv[1]);
+            return fd;
+        }
     }
 
     while (1) {

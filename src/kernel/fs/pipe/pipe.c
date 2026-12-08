@@ -35,6 +35,7 @@ static void pipe_close(inode_t *inode) {
     inode->count--;
     if (inode->count)
         return;
+
     inode->type = FS_TYPE_NONE;
 
     // 释放描述符 fifo
@@ -88,14 +89,20 @@ int sys_pipe(fd_t pipefd[2]) {
 
     task_t *task = running_task();
     file_t *files[2];
+    int ret = -EMFILE;
 
     pipefd[0] = fd_get(&files[0]);
-    if (pipefd[0] < EOK)
+    if (pipefd[0] < EOK) {
+        ret = pipefd[0];
         goto rollback;
+    }
 
     pipefd[1] = fd_get(&files[1]);
-    if (pipefd[1] < EOK)
+    if (pipefd[1] < EOK) {
+        ret = pipefd[1];
+        fd_put(pipefd[0]);
         goto rollback;
+    }
 
     files[0]->inode = inode;
     files[0]->flags = O_RDONLY;
@@ -106,10 +113,8 @@ int sys_pipe(fd_t pipefd[2]) {
     return EOK;
 
 rollback:
-    for (size_t i = 0; i < 2; i++) {
-        fd_put(pipefd[i]);
-    }
-    return -EMFILE;
+    iput(inode);
+    return ret;
 }
 
 static fs_op_t pipe_op = {

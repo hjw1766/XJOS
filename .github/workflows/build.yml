@@ -1,0 +1,32 @@
+name: build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential nasm gcc-multilib qemu-system-x86 util-linux python3
+
+      - name: Build image
+        run: make
+
+      - name: Boot smoke check
+        run: sudo make check
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: xjos-master.img
+          path: build/master.img
+          if-no-files-found: error

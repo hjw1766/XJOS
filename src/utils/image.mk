@@ -1,5 +1,9 @@
 BUSYBOX_APPLETS ?= ls cat echo env sh
 
+# Sectors reserved for system.bin, starting at LBA 10 (right after loader.bin).
+# Kept below the first partition (LBA 2048) and below loader.asm's BLOCK_SIZE loop limits.
+KERNEL_MAX_SECTORS ?= 1000
+
 .NOTPARALLEL: image $(BUILD_DIR)/master.img $(BUILD_DIR)/slave.img
 
 # MUSIC:= $(SRC_DIR)/utils/KN.mp3
@@ -29,11 +33,18 @@ $(BUILD_DIR)/master.img: $(BUILD_DIR)/boot/boot.bin \
 # write loader.bin
 	dd if=$(BUILD_DIR)/boot/loader.bin of=$@ bs=512 count=4 seek=2 conv=notrunc
 
-# test system.bin < 128k
-	test -n "$$(find $(BUILD_DIR)/system.bin -size -500k)"
+# test system.bin fits in the sectors reserved for it (keep in sync with the dd below)
+	@size=$$(stat -c%s "$(BUILD_DIR)/system.bin"); \
+	limit=$$(( $(KERNEL_MAX_SECTORS) * 512 )); \
+	if [ "$$size" -gt "$$limit" ]; then \
+		echo "ERROR: $(BUILD_DIR)/system.bin is $$size bytes, limit is $$limit bytes ($(KERNEL_MAX_SECTORS) sectors)."; \
+		echo "       A size near 134 MB means objcopy padded the 0x10000..0x08048000 hole:"; \
+		echo "       make sure LDFLAGS contains '-z noseparate-code' (see makefile)."; \
+		exit 1; \
+	fi
 
 # write system.bin
-	dd if=$(BUILD_DIR)/system.bin of=$@ bs=512 count=1000 seek=10 conv=notrunc
+	dd if=$(BUILD_DIR)/system.bin of=$@ bs=512 count=$(KERNEL_MAX_SECTORS) seek=10 conv=notrunc
 
 # part
 	sfdisk $@ < $(SRC_DIR)/utils/master.sfdisk

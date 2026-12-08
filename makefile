@@ -41,7 +41,7 @@ CFLAGS += -nostdlib                # Do not link standard library
 CFLAGS += -fno-stack-protector     # Disable stack protection
 CFLAGS += -Werror
 CFLAGS += -mno-sse -mno-sse2 -mno-mmx
-CFLAGS += -std=gnu17               # Keep legacy C semantics compatible with GCC15
+CFLAGS += -std=gnu17               # Keep legacy C semantics compatible with GCC15/16
 CFLAGS += -g                       # Add debug info
 CFLAGS += -I$(SRC_DIR)/include     # Add include path
 CFLAGS += -DXJOS
@@ -54,7 +54,16 @@ endif
 ASMFLAGS := -f elf32 -g -F dwarf
 
 # Linker options
-LDFLAGS := -m elf_i386 -static -z noexecstack
+#
+# -z noseparate-code is REQUIRED, not a style choice:
+#   Without it the toolchain's default "separate code" layout (binutils >= 2.31,
+#   hit when upgrading Fedora 44 -> 45 / GCC 15 -> 16) puts .rodata and .eh_frame
+#   in their own PT_LOAD at the default 0x08048000 base while -Ttext moves .text
+#   to 0x10000.  objcopy -O binary then pads the 0x10000..0x08048000 hole into
+#   build/system.bin (134 MB instead of ~150 KB), which both breaks the image
+#   size check and makes loader.asm receive a bogus KERNEL_SIZE.
+#   Keep .text/.rodata/.data/.bss inside one contiguous image.
+LDFLAGS := -m elf_i386 -static -z noexecstack -z noseparate-code
 LIB_LDFLAGS := -m elf_i386 -r -z noexecstack
 
 

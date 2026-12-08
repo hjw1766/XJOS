@@ -328,6 +328,9 @@ static inode_t *new_inode(dev_t dev, idx_t nr) {
 }
 
 // 关闭 inode
+static int minix_truncate(inode_t *inode);
+void minix_ifree(super_t *super, idx_t idx);
+
 static void minix_close(inode_t *inode) {
     assert(inode->type == FS_TYPE_MINIX);
 
@@ -340,6 +343,16 @@ static void minix_close(inode_t *inode) {
 
     if (inode->count) {
         return;
+    }
+
+    // nlinks 为 0 说明目录项已经删除，最后一个引用释放时回收数据块
+    if (inode->type == FS_TYPE_MINIX) {
+        minix_inode_t *minode = (minix_inode_t *)inode->desc;
+        if (minode->nlinks == 0 && inode->nr) {
+            minix_truncate(inode);
+            minix_ifree(inode->super, inode->nr);
+            inode->nr = 0;
+        }
     }
 
     // 释放 inode 对应的缓冲
@@ -356,18 +369,21 @@ static void minix_close(inode_t *inode) {
 static int minix_read(inode_t *inode, char *data, int len, off_t offset) {
     minix_inode_t *minode = (minix_inode_t *)inode->desc;
     if (ISCHR(minode->mode)) {
-        assert(minode->zone[0]);
+        if (!minode->zone[0])
+            return -ENODEV;
         return device_read(minode->zone[0], data, len, 0, 0);
     }
     else if (ISBLK(minode->mode)) {
-        assert(minode->zone[0]);
-        device_t *device = device_get(minode->zone[0]);
-        assert(len % BLOCK_SIZE == 0);
-        assert(device_read(minode->zone[0], data, len / BLOCK_SIZE, offset / BLOCK_SIZE, 0) == EOK);
-        return len;
+        if (!minode->zone[0])
+            return -ENODEV;
+        if (len % BLOCK_SIZE)
+            return -EINVAL;
+        err_t err = device_read(minode->zone[0], data, len / BLOCK_SIZE, offset / BLOCK_SIZE, 0);
+        return err ? err : len;
     }
 
-    assert(ISFILE(minode->mode) || ISDIR(minode->mode));
+    if (!ISFILE(minode->mode) && !ISDIR(minode->mode))
+        return -EINVAL;
 
     // 如果偏移量超过文件大小，返回 EOF
     if (offset >= minode->size) {
@@ -382,10 +398,13 @@ static int minix_read(inode_t *inode, char *data, int len, off_t offset) {
     while (left) {
         // 找到对应的文件便宜，所在文件块
         idx_t nr = minix_bmap(inode, offset / BLOCK_SIZE, false);
-        assert(nr);
+        if (nr == EOF)
+            return -EIO;
 
         // 读取文件块缓冲
         buffer_t *buf = bread(inode->dev, nr);
+        if (!buf)
+            return -EIO;
 
         // 文件块中的偏移量
         u32 start = offset % BLOCK_SIZE;
@@ -421,20 +440,22 @@ static int minix_read(inode_t *inode, char *data, int len, off_t offset) {
 static int minix_write(inode_t *inode, char *data, int len, off_t offset) {
     minix_inode_t *minode = (minix_inode_t *)inode->desc;
     if (ISCHR(minode->mode)) {
-        assert(minode->zone[0]);
-        device_t *device = device_get(minode->zone[0]);
+        if (!minode->zone[0])
+            return -ENODEV;
         return device_write(minode->zone[0], data, len, 0, 0);
     }
     else if (ISBLK(minode->mode)) {
-        assert(minode->zone[0]);
-        device_t *device = device_get(minode->zone[0]);
-        assert(len % BLOCK_SIZE == 0);
-        assert(device_write(minode->zone[0], data, len / BLOCK_SIZE, offset / BLOCK_SIZE, 0) == EOK);
-        return len;
+        if (!minode->zone[0])
+            return -ENODEV;
+        if (len % BLOCK_SIZE)
+            return -EINVAL;
+        err_t err = device_write(minode->zone[0], data, len / BLOCK_SIZE, offset / BLOCK_SIZE, 0);
+        return err ? err : len;
     }
 
-    // 不允许目录写入目录文件，修改目录有其他的专用方法
-    assert(ISFILE(minode->mode));
+    // 不允许写入目录文件，修改目录有其他的专用方法
+    if (!ISFILE(minode->mode))
+        return -EISDIR;
 
     // 开始的位置
     u32 begin = offset;
@@ -445,10 +466,13 @@ static int minix_write(inode_t *inode, char *data, int len, off_t offset) {
     while (left) {
         // 找到文件块，若不存在则创建
         idx_t nr = minix_bmap(inode, offset / BLOCK_SIZE, true);
-        assert(nr);
+        if (nr == EOF)
+            return -ENOSPC;
 
         // 将读入文件块
         buffer_t *buf = bread(inode->dev, nr);
+        if (!buf)
+            return -EIO;
         bdirty(buf, true);
 
         // 块中的偏移量
@@ -920,7 +944,8 @@ static bool is_empty(inode_t *inode) {
 // 删除目录
 int minix_rmdir(inode_t *dir, char *name) {
     minix_inode_t *dminode = (minix_inode_t *)dir->desc;
-    assert(ISDIR(dminode->mode));
+    if (!ISDIR(dminode->mode))
+        return -ENOTDIR;
 
     // 父目录无写权限
     if (!minix_permission(dir, P_WRITE)) {
@@ -970,22 +995,30 @@ int minix_rmdir(inode_t *dir, char *name) {
         goto rollback;
     }
 
-    assert(iminode->nlinks == 2);
+    if (iminode->nlinks != 2) {
+        ret = -EIO;
+        goto rollback;
+    }
 
-    assert(minix_truncate(inode) == EOK);
-    minix_ifree(inode->super, inode->nr);
+    if (!dminode->nlinks) {
+        ret = -EIO;
+        goto rollback;
+    }
+
+    // 先摘掉目录项并落盘，再让最后一个 iput 去回收数据块和 inode
+    entry->nr = 0;
+    bdirty(ebuf, true);
+    if (bwrite(ebuf) != EOK) {
+        ret = -EIO;
+        goto rollback;
+    }
 
     iminode->nlinks = 0;
     bdirty(inode->buf, true);
-    inode->nr = 0;
 
     dminode->nlinks--;
     dir->ctime = dir->atime = dminode->mtime = sys_time();
     bdirty(dir->buf, true);
-    assert(dminode->nlinks > 0);
-
-    entry->nr = 0;
-    bdirty(ebuf, true);
     ret = 0;
 
 rollback:
@@ -1078,7 +1111,10 @@ int minix_unlink(inode_t *dir, char *name) {
     }
 
     inode = iget(dir->dev, entry->nr);
-    assert(inode);
+    if (!inode) {
+        ret = -EIO;
+        goto rollback;
+    }
 
     minix_inode_t *minode = inode->desc;
 
@@ -1094,20 +1130,19 @@ int minix_unlink(inode_t *dir, char *name) {
     }
 
     if (!minode->nlinks) {
-        LOGK("deleting non exists file (%04x:%d)\n",
-             inode->super->count, inode->nr);
+        ret = -ENOENT;
+        goto rollback;
     }
 
     entry->nr = 0;
     bdirty(buf, true);
+    if (bwrite(buf) != EOK) {
+        ret = -EIO;
+        goto rollback;
+    }
 
     minode->nlinks--;
     bdirty(inode->buf, true);
-
-    if (minode->nlinks == 0) {
-        minix_truncate(inode);
-        minix_ifree(inode->super, inode->nr);
-    }
     ret = 0;
 
 rollback:

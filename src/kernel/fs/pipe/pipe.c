@@ -22,6 +22,8 @@ static inode_t *pipe_open() {
     inode->count = 2;
     // 管道类型
     inode->type = FS_TYPE_PIPE;
+    inode->rd_end = 1;
+    inode->wr_end = 1;
     // 管道操作
     inode->op = fs_get_op(FS_TYPE_PIPE);
     // 初始化输入输出设备
@@ -33,9 +35,21 @@ static void pipe_close(inode_t *inode) {
     if (!inode)
         return;
     inode->count--;
-    if (inode->count)
+    if (inode->count > 0)
         return;
 
+    // wake whoever is blocked before the fifo and its page disappear
+    if (inode->rxwaiter) {
+        task_unblock(inode->rxwaiter, EOK);
+        inode->rxwaiter = NULL;
+    }
+    if (inode->txwaiter) {
+        task_unblock(inode->txwaiter, EOK);
+        inode->txwaiter = NULL;
+    }
+
+    inode->rd_end = 0;
+    inode->wr_end = 0;
     inode->type = FS_TYPE_NONE;
 
     // 释放描述符 fifo
@@ -51,9 +65,15 @@ static int pipe_read(inode_t *inode, char *data, int count, off_t offset) {
     int nr = 0;
     while (nr < count) {
         if (fifo_empty(fifo)) {
-            assert(inode->rxwaiter == NULL);
+            // no writer left: end of file
+            if (!inode->wr_end)
+                break;
             inode->rxwaiter = running_task();
-            task_block(inode->rxwaiter, NULL, TASK_BLOCKED, TIMELESS);
+            int ret = task_block(inode->rxwaiter, NULL, TASK_BLOCKED, TIMELESS);
+            inode->rxwaiter = NULL;
+            if (ret < EOK)
+                break;
+            continue;
         }
         data[nr++] = fifo_get(fifo);
         if (inode->txwaiter) {
@@ -68,10 +88,17 @@ static int pipe_write(inode_t *inode, char *data, int count, off_t offset) {
     fifo_t *fifo = (fifo_t *)inode->desc;
     int nr = 0;
     while (nr < count) {
+        // no reader left
+        if (!inode->rd_end)
+            return nr ? nr : -EPIPE;
+
         if (fifo_full(fifo)) {
-            assert(inode->txwaiter == NULL);
             inode->txwaiter = running_task();
-            task_block(inode->txwaiter, NULL, TASK_BLOCKED, TIMELESS);
+            int ret = task_block(inode->txwaiter, NULL, TASK_BLOCKED, TIMELESS);
+            inode->txwaiter = NULL;
+            if (ret < EOK)
+                break;
+            continue;
         }
         fifo_put(fifo, data[nr++]);
         if (inode->rxwaiter) {

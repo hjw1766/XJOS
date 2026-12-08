@@ -73,6 +73,9 @@ typedef struct inode_t {
 
     struct task_t *rxwaiter;    // read wait process
     struct task_t *txwaiter;    // write wait process
+
+    int rd_end;     // open read ends (pipe only)
+    int wr_end;     // open write ends (pipe only)
 } inode_t;
 
 typedef struct super_t {

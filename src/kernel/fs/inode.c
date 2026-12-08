@@ -109,5 +109,7 @@ void inode_init() {
         inode->type = FS_TYPE_NONE;
         inode->rxwaiter = NULL;
         inode->txwaiter = NULL;
+        inode->rd_end = 0;
+        inode->wr_end = 0;
     }
 }

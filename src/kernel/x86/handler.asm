@@ -175,15 +175,13 @@ handler_entry_table:
 
 section .text
 
-extern syscall_check
 extern syscall_table
+; Keep in sync with SYSCALL_SIZE (gate.c has the matching _Static_assert).
+SYSCALL_COUNT equ 512
+
 global syscall_handler
 syscall_handler:
     ; xchg bx, bx
-
-    push eax
-    call syscall_check
-    add esp, 4
 
     push 0x20250901         ; match stack
 
@@ -205,8 +203,18 @@ syscall_handler:
     push ecx    ; arg2
     push ebx    ; arg1
 
-    call [syscall_table + eax * 4]
+    ; Range-check before indexing the table: an out-of-range number from user mode
+    ; gets -ENOSYS back instead of a kernel panic.
+    cmp eax, SYSCALL_COUNT
+    jae .bad_nr
 
+    call [syscall_table + eax * 4]
+    jmp .leave
+
+.bad_nr:
+    mov eax, -38            ; -ENOSYS
+
+.leave:
     ; xchg bx, bx
     add esp, (6 * 4)     ; system invoke return
 

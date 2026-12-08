@@ -1,6 +1,7 @@
 #include <xjos/interrupt.h>
 #include <xjos/assert.h>
 #include <xjos/debug.h>
+#include <xjos/errno.h>
 #include <xjos/syscall_nr.h>
 #include <xjos/task.h>
 #include <fs/buffer.h>
@@ -9,17 +10,19 @@
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
 
 
+/*
+ * Dispatch is range-checked in syscall_handler (src/kernel/x86/handler.asm) before
+ * the table is indexed, and unassigned slots point at sys_default.  Both paths must
+ * hand user mode -ENOSYS instead of panicking the kernel.
+ * Keep SYSCALL_COUNT in handler.asm in sync with SYSCALL_SIZE.
+ */
+_Static_assert(SYSCALL_SIZE == 512, "SYSCALL_SIZE changed: update SYSCALL_COUNT in handler.asm");
+
 handler_t syscall_table[SYSCALL_SIZE];
 
 
-void syscall_check(u32 nr) {
-    if (nr >= SYSCALL_SIZE)
-        panic("Invalid system call number %d", nr);
-}
-
-
-static void sys_default() {
-    panic("Ssycall not implemented");
+static int sys_default(void) {
+    return -ENOSYS;
 }
 
 int sys_sync() {

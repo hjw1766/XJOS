@@ -6,7 +6,9 @@ src/bochsrc
 bochs/
 test/
 *.py
+!tools/smoke.py
 note/
 *.sh
 *.json
-*.cache
+*.cache__pycache__/
+.cache/

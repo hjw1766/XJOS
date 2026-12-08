@@ -39,6 +39,12 @@ database:
 qemu: $(IMAGES) netup
 	$(QEMU) $(QEMU_DISK)
 
+# Headless boot regression: builds the images, boots them under QEMU and asserts the
+# kernel reached the shell.  See tools/smoke.py for what is actually checked.
+.PHONY: check
+check: $(IMAGES)
+	@python3 tools/smoke.py --build $(BUILD_DIR)
+
 .PHONY: qemug
 qemug: $(IMAGES) netup
 	$(QEMU) $(QEMU_DISK) $(QEMU_DEBUG)

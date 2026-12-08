@@ -45,6 +45,7 @@ CFLAGS += -std=gnu17               # Keep legacy C semantics compatible with GCC
 CFLAGS += -g                       # Add debug info
 CFLAGS += -I$(SRC_DIR)/include     # Add include path
 CFLAGS += -DXJOS
+CFLAGS += -MMD -MP                 # Emit .d files so header edits trigger rebuilds
 
 ifeq ($(DEBUG), 1)
 CFLAGS += -DXJOS_DEBUG
@@ -83,12 +84,23 @@ KERNEL_OBJS_AUTO := \
 KERNEL_COMMON_C_SRCS := $(shell find $(SRC_DIR)/libs/common -type f -name '*.c' | LC_ALL=C sort)
 KERNEL_COMMON_OBJS := $(patsubst $(SRC_DIR)/libs/common/%.c,$(BUILD_DIR)/kernel/common/%.o,$(KERNEL_COMMON_C_SRCS))
 
+# DEBUG=1 used to link user-space objects (init.o, sh.o, libc) straight into the
+# kernel so a debugger could step through userland code running on a kernel thread.
+# That silently polluted kernel.bin, so the legacy path is now opt-in and visible
+# in the link line: DEBUG=1 KERNEL_DEBUG_UTILS=1.
+KERNEL_DEBUG_UTILS ?= 0
 ifeq ($(DEBUG), 1)
+ifeq ($(KERNEL_DEBUG_UTILS), 1)
 KERNEL_DEBUG_OBJS := \
 	$(BUILD_DIR)/user/init.o \
 	$(BUILD_DIR)/user/builtin/sh.o \
     $(BUILD_DIR)/libs/libc/printf.o \
     $(BUILD_DIR)/libs/libc/syscall.o
+CFLAGS += -DXJOS_DEBUG_UTILS
+else
+$(warning DEBUG=1 without KERNEL_DEBUG_UTILS=1: legacy in-kernel userland is disabled)
+KERNEL_DEBUG_OBJS :=
+endif
 else
 KERNEL_DEBUG_OBJS :=
 endif
@@ -198,10 +210,12 @@ BUILTIN_APPS := \
 	$(BUILD_DIR)/user/init.out \
 
 # 5. 链接内核 (kernel.bin)
-$(BUILD_DIR)/kernel.bin: $(KERNEL_OBJS)
+# Section placement is pinned by src/kernel/kernel.ld (see the comment there for the
+# 134 MB system.bin story); -Ttext is gone on purpose.
+$(BUILD_DIR)/kernel.bin: $(KERNEL_OBJS) $(SRC_DIR)/kernel/kernel.ld
 	@mkdir -p $(dir $@)
 	@echo "LD		$<"
-	@$(LD) $(LDFLAGS) -Ttext $(ENTRYPOINT) $^ $(LIBGCC) -o $@
+	@$(LD) $(LDFLAGS) -T $(SRC_DIR)/kernel/kernel.ld $(KERNEL_OBJS) $(LIBGCC) -o $@
 
 # 6. 生成最终镜像
 $(BUILD_DIR)/system.bin: $(BUILD_DIR)/kernel.bin
@@ -212,6 +226,11 @@ $(BUILD_DIR)/system.map: $(BUILD_DIR)/kernel.bin
 	@echo "NM		$<"
 	@nm $< | sort > $@
 
+
+# Header dependency tracking: CFLAGS carries -MMD -MP, so every object drops a .d file
+# next to it.  The shell scan runs before the build; on a pristine tree the list is empty.
+DEPS := $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
+-include $(DEPS)
 
 include $(SRC_DIR)/utils/image.mk
 include $(SRC_DIR)/utils/net.mk

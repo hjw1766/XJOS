@@ -44,7 +44,7 @@ int main(int argc, char **argv, char **envp) {
     }
 }
 
-#ifdef XJOS_DEBUG
+#ifdef XJOS_DEBUG_UTILS
 
 void init_user_thread() {
     main(0, NULL, NULL);

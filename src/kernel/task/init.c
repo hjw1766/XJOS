@@ -59,7 +59,7 @@ void init_thread() {
 
     task_sync_done = true; // 标记初始化完成
     // 5. 进入用户模式，运行 init 进程
-#ifdef XJOS_DEBUG
+#if defined(XJOS_DEBUG) && defined(XJOS_DEBUG_UTILS)
 
     task_to_user_mode(init_user_thread);
 

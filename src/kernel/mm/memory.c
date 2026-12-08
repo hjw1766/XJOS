@@ -588,7 +588,7 @@ static u32 copy_page(u32 src_vaddr) {
     entry->user = 0;
     flush_tlb(COPY_WINDOW);
 
-    memcpy((void *)COPY_WINDOW, (void *)src_vaddr, PAGE_SIZE);
+    memcpy((void *)COPY_WINDOW, (void *)PAGE(IDX(src_vaddr)), PAGE_SIZE);
 
     entry->present = false;
     flush_tlb(COPY_WINDOW);

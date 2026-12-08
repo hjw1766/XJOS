@@ -120,7 +120,8 @@ int sys_write(unsigned int fd, char *buf, int count)
         return -EPERM;
 
     inode_t *inode = file->inode;
-    assert(inode);
+    if (!inode)
+        return -EIO;
 
     int len = inode->op->write(inode, buf, count, file->offset);
 
@@ -137,26 +138,30 @@ int sys_lseek(fd_t fd, off_t offset, whence_t whence)
     if ((ret = fd_check(fd, &file)) < EOK)
         return ret;
 
-    assert(file->inode);
+    if (!file->inode)
+        return -EIO;
 
+    int32 base = 0;
     switch (whence)
     {
     case SEEK_SET:
-        assert(offset >= 0);
-        file->offset = offset;
+        base = 0;
         break;
     case SEEK_CUR:
-        assert(file->offset + offset >= 0);
-        file->offset += offset;
+        base = file->offset;
         break;
     case SEEK_END:
-        assert(file->inode->size + offset >= 0);
-        file->offset = file->inode->size + offset;
+        base = file->inode->size;
         break;
     default:
-        panic("whence not defined !!!");
-        break;
+        return -EINVAL;
     }
+
+    long long off = (long long)base + offset;
+    if (off < 0 || off > 0x7fffffff)
+        return -EINVAL;
+
+    file->offset = (off_t)off;
     return file->offset;
 }
 
@@ -212,14 +217,15 @@ int sys_fstat(fd_t fd, stat_t *statbuf)
         return ret;
 
     inode_t *inode = file->inode;
-    assert(inode);
+    if (!inode)
+        return -EIO;
     return inode->op->stat(inode, statbuf);
 }
 
 // 控制设备输入输出
 int sys_ioctl(fd_t fd, int cmd, void *args)
 {
-    if (fd >= TASK_FILE_NR)
+    if (fd < 0 || fd >= TASK_FILE_NR)
         return -EBADF;
 
     task_t *task = running_task();
@@ -279,10 +285,13 @@ static void path_push(char *path, const char *name)
 }
 
 // 计算 当前路径 pwd 和新路径 pathname, 存入 pwd
-void abspath(char *pwd, const char *pathname)
+err_t abspath(char *pwd, const char *pathname)
 {
     char tmp[MAX_PATH_LEN];
     char name[MAXNAMELEN + 1];
+
+    if (!pathname)
+        return -EINVAL;
 
     if (IS_SEPARATOR(pathname[0]))
         strcpy(tmp, "/");
@@ -301,7 +310,9 @@ void abspath(char *pwd, const char *pathname)
         while (pathname[len] && !IS_SEPARATOR(pathname[len]))
             len++;
 
-        assert(len <= MAXNAMELEN);
+        if (len > MAXNAMELEN)
+            return -ENAMETOOLONG;
+
         memcpy(name, pathname, len);
         name[len] = EOS;
 
@@ -315,6 +326,8 @@ void abspath(char *pwd, const char *pathname)
         }
         else
         {
+            if (strlen(tmp) + 1 + len >= MAX_PATH_LEN)
+                return -ENAMETOOLONG;
             path_push(tmp, name);
         }
 
@@ -322,15 +335,17 @@ void abspath(char *pwd, const char *pathname)
     }
 
     strlcpy(pwd, tmp, MAX_PATH_LEN);
+    return EOK;
 }
 
 int sys_chdir(char *pathname)
 {
+    if (!pathname)
+        return -EINVAL;
+
     inode_t *inode = namei(pathname);
     if (!inode)
         return -ENOENT;
-
-    assert(inode->dev > 0);
 
     int ret = -ERROR;
     task_t *task = running_task();
@@ -341,7 +356,12 @@ int sys_chdir(char *pathname)
         goto rollback;
     }
 
-    abspath(task->pwd, pathname);
+    err_t err = abspath(task->pwd, pathname);
+    if (err < 0)
+    {
+        ret = err;
+        goto rollback;
+    }
 
     if (inode == task->ipwd)
     {
@@ -690,7 +710,11 @@ int sys_mkfs(char *devname, int args)
     }
 
     dev_t dev = inode->rdev;
-    assert(dev);
+    if (!dev)
+    {
+        ret = -EINVAL;
+        goto rollback;
+    }
     ret = inode->op->mkfs(dev, args);
 
 rollback:

@@ -99,7 +99,8 @@ void task_signal() {
     if (!map)
         return; // 没有可处理的信号
     
-    assert(task->uid); // 内核进程不应该处理信号
+    if (!task->uid)     // 内核进程不应该处理信号
+        return;
     int sig = 1;
 
     for (; sig <= MAXSIG; sig++) {

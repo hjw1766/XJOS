@@ -9,6 +9,10 @@
 #include <xjos/global.h>
 #include <xjos/arena.h>
 
+// user supplied argv/envp limits
+#define MAX_ARGS 64
+#define ARG_MAX  (8 * 1024)
+
 
 #if 0
 #include <elf.h>
@@ -263,9 +267,15 @@ static u32 load_elf(inode_t *inode) {
     if (!elf_validate(ehdr))
         return EOF;
 
+    // program headers must fit in the first page behind the ELF header
+    if (ehdr->e_phnum * ehdr->e_phentsize > PAGE_SIZE - sizeof(Elf32_Ehdr))
+        return EOF;
+
     // read program headers
     Elf32_Phdr *phdr = (Elf32_Phdr *)(USER_EXEC_ADDR + sizeof(Elf32_Ehdr));
     n = inode->op->read(inode, (char *)phdr, ehdr->e_phnum * ehdr->e_phentsize, ehdr->e_phoff);
+    if (n != (int)(ehdr->e_phnum * ehdr->e_phentsize))
+        return EOF;
 
     Elf32_Phdr *ptr = phdr;
     for (size_t i = 0; i < ehdr->e_phnum; i++, ptr++) {
@@ -292,6 +302,10 @@ static u32 copy_argv_envp(char *filename, char *argv[], char *envp[]) {
     int argc = count_argv(argv);
     int envc = count_argv(envp);
 
+    // the kernel staging area is four pages; user controlled strings must fit
+    if (argc > MAX_ARGS || envc > MAX_ARGS)
+        return 0;
+
     // allocate kernel pages for argv and envp
     u32 pages = alloc_kpage(4);
     u32 pages_end = pages + 4 * PAGE_SIZE;
@@ -314,6 +328,8 @@ static u32 copy_argv_envp(char *filename, char *argv[], char *envp[]) {
     //copy envp
     for (int i = envc - 1; i >= 0; i--) {
         len = strlen(envp[i]) + 1;
+        if (len > (int)ARG_MAX || (u32)(ktop - len) < pages)
+            goto rollback;
         ktop -= len;
         utop -= len;
         memcpy(ktop, envp[i], len);
@@ -323,20 +339,19 @@ static u32 copy_argv_envp(char *filename, char *argv[], char *envp[]) {
     // copy argv
     for (int i = argc - 1; i >= 0; i--) {
         len = strlen(argv[i]) + 1;
+        if (len > (int)ARG_MAX || (u32)(ktop - len) < pages)
+            goto rollback;
         ktop -= len;
         utop -= len;
         memcpy(ktop, argv[i], len);
         argvk[i] = utop;
     }
 
-    // // copy filename argv[0]
-    // len = strlen(filename) + 1;
-    // ktop -= len;
-    // utop -= len;
-    // memcpy(ktop, filename, len);
-    // argvk[0] = utop;
-
     // store argv and envp pointers
+    len = (envc + argc + 2) * 4;
+    if ((u32)(ktop - len) < pages)
+        goto rollback;
+
     ktop -= (envc + 1) * 4;
     memcpy(ktop, envpk, (envc + 1) * 4);
 
@@ -346,10 +361,10 @@ static u32 copy_argv_envp(char *filename, char *argv[], char *envp[]) {
     ktop -= 4;
     *(int *)ktop = argc;
 
-    assert((u32)ktop > pages);
-
     // copy to user stack
     len = (pages_end - (u32)ktop);
+    if (len > USER_STACK_SIZE)
+        goto rollback;
     utop = (char *)(USER_STACK_TOP - len);
     memcpy(utop, ktop, len);
 
@@ -357,6 +372,11 @@ static u32 copy_argv_envp(char *filename, char *argv[], char *envp[]) {
     free_kpage(pages, 4);
 
     return (u32)utop;
+
+rollback:
+    free_kpage((u32)argvk, 1);
+    free_kpage(pages, 4);
+    return 0;
 }
 
 extern int sys_brk();
@@ -385,6 +405,10 @@ int sys_execve(char *filename, char *argv[], char *envp[]) {
     strlcpy(task->name, kfilename, TASK_NAME_LEN);
 
     u32 top = copy_argv_envp(filename, argv, envp);
+    if (!top) {
+        ret = -E2BIG;
+        goto rollback;
+    }
 
     task->end = USER_EXEC_ADDR;
     sys_brk(USER_EXEC_ADDR); // reset brk

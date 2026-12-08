@@ -52,7 +52,7 @@ void put_file(file_t *file) {
 
 err_t fd_check(fd_t fd, file_t **file) {
     task_t *task = running_task();
-    if (fd >= TASK_FILE_NR || !task->files[fd])
+    if (fd < 0 || fd >= TASK_FILE_NR || !task->files[fd])
         return -EINVAL;
 
     *file = task->files[fd];

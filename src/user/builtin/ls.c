@@ -96,13 +96,19 @@ void reckon_size(int *size, char *qualifer) {
 
 int cmd_ls(int argc, char **argv, char **envp) {
     (void)envp;
-    fd_t fd = open(".", O_RDONLY, 0);
+
+    char *path = ".";
+    bool list = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-l"))
+            list = true;
+        else
+            path = argv[i];
+    }
+
+    fd_t fd = open(path, O_RDONLY, 0);
     if (fd < 0)
         return fd;
-
-    bool list = false;
-    if (argc == 2 && !strcmp(argv[1], "-l"))
-        list = true;
 
     lseek(fd, 0, SEEK_SET);
     dentry_t entry;

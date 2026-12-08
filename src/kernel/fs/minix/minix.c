@@ -28,7 +28,8 @@ idx_t minix_balloc(super_t *super) {
 
     for (size_t i = 0; i < desc->zmap_blocks; i++) {
         buf = bread(super->dev, bidx + i);
-        assert(buf);
+        if (!buf)
+            return EOF;
 
         // 将整个缓冲区作为位图
         bitmap_make(&map, buf->data, BLOCK_SIZE, i * BLOCK_BITS + desc->firstdatazone - 1);
@@ -36,47 +37,64 @@ idx_t minix_balloc(super_t *super) {
         // 从位图中扫描一位
         bit = bitmap_scan(&map, 1);
         if (bit != EOF) {
-            // 如果扫描成功，则 标记缓冲区脏，中止查找
-            assert(bit < desc->zones);
-            buf->dirty = true;
-            break;
+            if (bit >= desc->zones) {
+                // 位图里的空位落在文件系统之外，不能分配
+                LOGK("minix_balloc: bitmap points at zone %d >= %d", bit, desc->zones);
+                bit = EOF;
+            } else {
+                // 如果扫描成功，则 标记缓冲区脏，中止查找
+                bdirty(buf, true);
+                break;
+            }
         }
+        brelse(buf);
+        buf = NULL;
     }
-    brelse(buf); // todo 调试期间强同步
+    brelse(buf);
     return bit;
 }
 
 // 释放一个文件块
 void minix_bfree(super_t *super, idx_t idx) {
     minix_super_t *desc = (minix_super_t *)super->desc;
-    assert(idx < desc->zones);
 
-    buffer_t *buf;
+    // 不能释放数据区之外的块号（损坏的 inode 可能给出任意值）
+    if (idx < desc->firstdatazone || idx >= desc->zones) {
+        LOGK("minix_bfree: zone %d out of range [%d, %d)", idx, desc->firstdatazone, desc->zones);
+        return;
+    }
+
+    buffer_t *buf = NULL;
     bitmap_t map;
 
     idx_t bidx = 2 + desc->imap_blocks;
 
     for (size_t i = 0; i < desc->zmap_blocks; i++) {
-        // 跳过开始的块
-        if (idx > BLOCK_BITS * (i + 1)) {
+        // 跳到该块位图所覆盖的区间
+        if (idx >= BLOCK_BITS * (i + 1))
             continue;
-        }
 
         buf = bread(super->dev, bidx + i);
-        assert(buf);
+        if (!buf)
+            return;
 
         // 将整个缓冲区作为位图
         bitmap_make(&map, buf->data, BLOCK_SIZE, BLOCK_BITS * i + desc->firstdatazone - 1);
 
+        if (!bitmap_test(&map, idx)) {
+            LOGK("minix_bfree: zone %d is already free", idx);
+            brelse(buf);
+            return;
+        }
+
         // 将 idx 对应的位图置位 0
-        assert(bitmap_test(&map, idx));
         bitmap_set(&map, idx, 0);
 
         // 标记缓冲区脏
-        buf->dirty = true;
+        bdirty(buf, true);
         break;
     }
-    brelse(buf); // todo 调试期间强同步
+    brelse(buf);
 }
 
 // 分配一个文件系统 inode
@@ -89,51 +107,67 @@ idx_t minix_ialloc(super_t *super) {
     idx_t bidx = 2;
     for (size_t i = 0; i < desc->imap_blocks; i++) {
         buf = bread(super->dev, bidx + i);
-        assert(buf);
+        if (!buf)
+            return EOF;
 
         bitmap_make(&map, buf->data, BLOCK_SIZE, i * BLOCK_BITS + 1);
         bit = bitmap_scan(&map, 1);
         if (bit != EOF) {
-            assert(bit <= desc->inodes);
-            buf->dirty = true;
-            break;
+            if (bit > desc->inodes) {
+                LOGK("minix_ialloc: bitmap points at inode %d > %d", bit, desc->inodes);
+                bit = EOF;
+            } else {
+                bdirty(buf, true);
+                break;
+            }
         }
+        brelse(buf);
+        buf = NULL;
     }
-    brelse(buf); // todo 调试期间强同步
+    brelse(buf);
     return bit;
 }
 
 // 释放一个文件系统 inode
 void minix_ifree(super_t *super, idx_t idx) {
     minix_super_t *desc = (minix_super_t *)super->desc;
-    assert(idx <= desc->inodes);
 
-    buffer_t *buf;
+    if (idx < 1 || idx > desc->inodes) {
+        LOGK("minix_ifree: inode %d out of range [1, %d]", idx, desc->inodes);
+        return;
+    }
+
+    buffer_t *buf = NULL;
     bitmap_t map;
 
     idx_t bidx = 2;
     for (size_t i = 0; i < desc->imap_blocks; i++) {
-        if (idx > BLOCK_BITS * (i + 1)) {
+        if (idx >= BLOCK_BITS * (i + 1))
             continue;
-        }
 
         buf = bread(super->dev, bidx + i);
-        assert(buf);
+        if (!buf)
+            return;
 
         bitmap_make(&map, buf->data, BLOCK_SIZE, i * BLOCK_BITS + 1);
-        assert(bitmap_test(&map, idx));
+        if (!bitmap_test(&map, idx)) {
+            LOGK("minix_ifree: inode %d is already free", idx);
+            brelse(buf);
+            return;
+        }
         bitmap_set(&map, idx, 0);
-        buf->dirty = true;
+        bdirty(buf, true);
         break;
     }
-    brelse(buf); // todo 调试期间强同步
+    brelse(buf);
 }
 
 // 获取 inode 第 block 块的索引值
 // 如果不存在 且 create 为 true，则创建
 idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
     // 确保 block 合法
-    assert(block >= 0 && block < TOTAL_BLOCK);
+    if (block < 0 || block >= TOTAL_BLOCK)
+        return EOF;
 
     // 数组索引
     u16 index = block;
@@ -170,6 +204,8 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
     }
 
     block -= INDIRECT1_BLOCK;
+    if (block >= INDIRECT2_BLOCK)
+        return EOF;
     assert(block < INDIRECT2_BLOCK);
     index = DIRECT_BLOCK + 1;
     level = 2;
@@ -179,8 +215,14 @@ reckon:
     for (; level >= 0; level--) {
         // 如果不存在 且 create 则申请一块文件块
         if (!array[index] && create) {
-            array[index] = minix_balloc(inode->super);
-            buf->dirty = true;
+            idx_t zone = minix_balloc(inode->super);
+            if (zone == EOF) {
+                // 磁盘已满：不要把 0xffff 写进 zone 数组
+                brelse(buf);
+                return EOF;
+            }
+            array[index] = zone;
+            bdirty(buf, true);
         }
 
         brelse(buf);
@@ -192,6 +234,8 @@ reckon:
 
         // level 不为 0，处理下一级索引
         buf = bread(inode->dev, array[index]);
+        if (!buf)
+            return EOF;
         index = block / divider;
         block = block % divider;
         divider /= BLOCK_INDEXES;
@@ -267,7 +311,7 @@ static inode_t *new_inode(dev_t dev, idx_t nr) {
 
     // assert(inode->desc->nlinks == 0);
 
-    inode->buf->dirty = true;
+    bdirty(inode->buf, true);
 
     minix_inode_t *minode = (minix_inode_t *)inode->desc;
     memset(minode, 0, sizeof(minix_inode_t));
@@ -405,7 +449,7 @@ static int minix_write(inode_t *inode, char *data, int len, off_t offset) {
 
         // 将读入文件块
         buffer_t *buf = bread(inode->dev, nr);
-        buf->dirty = true;
+        bdirty(buf, true);
 
         // 块中的偏移量
         u32 start = offset % BLOCK_SIZE;
@@ -424,7 +468,7 @@ static int minix_write(inode_t *inode, char *data, int len, off_t offset) {
         // 如果偏移量大于文件大小，则更新
         if (offset > minode->size) {
             inode->size = minode->size = offset;
-            inode->buf->dirty = true;
+            bdirty(inode->buf, true);
         }
 
         // 拷贝内容
@@ -502,7 +546,7 @@ static int minix_truncate(inode_t *inode) {
     minode->zone[DIRECT_BLOCK + 1] = 0;
 
     inode->size = minode->size = 0;
-    inode->buf->dirty = true;
+    bdirty(inode->buf, true);
     minode->mtime = sys_time();
     bwrite(inode->buf);
     return EOK;
@@ -571,9 +615,12 @@ static buffer_t *find_entry(inode_t *dir, const char *name, char **next, minix_d
         if (!buf || (u32)entry >= (u32)buf->data + BLOCK_SIZE) {
             brelse(buf);
             block = minix_bmap(dir, i / BLOCK_DENTRIES, false);
-            assert(block);
+            if (block == EOF)
+                return NULL;
 
             buf = bread(dir->dev, block);
+            if (!buf)
+                return NULL;
             entry = (minix_dentry_t *)buf->data;
         }
         if (match_name(name, entry->name, next) && entry->nr) {
@@ -595,9 +642,17 @@ static buffer_t *add_entry(inode_t *dir, const char *name, minix_dentry_t **resu
         return buf;
     }
 
-    // name 中不能有分隔符
-    for (size_t i = 0; i < NAME_LEN && name[i]; i++) {
-        assert(!IS_SEPARATOR(name[i]));
+    // name 必须装得进目录项，且不能含分隔符
+    size_t namelen = strlen(name);
+    if (namelen >= NAME_LEN) {
+        LOGK("add_entry: name too long (%d >= %d)", namelen, NAME_LEN);
+        return NULL;
+    }
+    for (size_t i = 0; i < namelen; i++) {
+        if (IS_SEPARATOR(name[i])) {
+            LOGK("add_entry: name contains a separator");
+            return NULL;
+        }
     }
 
     idx_t i = 0;
@@ -609,15 +664,18 @@ static buffer_t *add_entry(inode_t *dir, const char *name, minix_dentry_t **resu
         if (!buf || (u32)entry >= (u32)buf->data + BLOCK_SIZE) {
             brelse(buf);
             block = minix_bmap(dir, i / BLOCK_DENTRIES, true);
-            assert(block);
+            if (block == EOF)
+                return NULL;
 
             buf = bread(dir->dev, block);
+            if (!buf)
+                return NULL;
             entry = (minix_dentry_t *)buf->data;
         }
         if (i * sizeof(minix_dentry_t) >= minode->size) {
             entry->nr = 0;
             dir->size = minode->size = (i + 1) * sizeof(minix_dentry_t);
-            dir->buf->dirty = true;
+            bdirty(dir->buf, true);
         }
         if (entry->nr) {
             continue;
@@ -625,9 +683,9 @@ static buffer_t *add_entry(inode_t *dir, const char *name, minix_dentry_t **resu
 
         strlcpy(entry->name, name, NAME_LEN);
 
-        buf->dirty = true;
+        bdirty(buf, true);
         dir->mtime = minode->mtime = sys_time();
-        dir->buf->dirty = true;
+        bdirty(dir->buf, true);
         *result = entry;
         return buf;
     };
@@ -668,9 +726,18 @@ static int minix_open(inode_t *dir, char *name, int flags, int mode, inode_t **r
         goto rollback;
     }
 
-    entry->nr = minix_ialloc(dir->super);
+    idx_t dinr = minix_ialloc(dir->super);
+    if (dinr == EOF) {
+        LOGK("minix_open: no free inode on device %d", dir->dev);
+        ret = -ENOSPC;
+        goto rollback;
+    }
+    entry->nr = dinr;
     inode = new_inode(dir->dev, entry->nr);
-    assert(inode);
+    if (!inode) {
+        ret = -ENOSPC;
+        goto rollback;
+    }
 
     task_t *task = running_task();
 
@@ -750,13 +817,18 @@ int minix_mkdir(inode_t *dir, char *name, int mode) {
         goto rollback;
     }
 
-    ebuf->dirty = true;
+    bdirty(ebuf, true);
     idx_t idx = minix_ialloc(dir->super);
+    if (idx == EOF) {
+        LOGK("minix_mkdir: no free inode on device %d", dir->dev);
+        return -ENOSPC;
+    }
     entry->nr = idx;
 
     task_t *task = running_task();
     inode_t *inode = new_inode(dir->dev, entry->nr);
-    assert(inode);
+    if (!inode)
+        return -ENOSPC;
 
     minix_inode_t *iminode = (minix_inode_t *)inode->desc;
     inode->mode = iminode->mode = (mode & 0777 & ~task->umask) | IFDIR;
@@ -764,7 +836,7 @@ int minix_mkdir(inode_t *dir, char *name, int mode) {
     iminode->nlinks = 2;                                      // 一个是 '.' 一个是 name
 
     // 父目录链接数加 1
-    dir->buf->dirty = true;
+    bdirty(dir->buf, true);
     dminode->nlinks++; // ..
 
     // 写入 inode 目录中的默认目录项
@@ -774,7 +846,7 @@ int minix_mkdir(inode_t *dir, char *name, int mode) {
     zbuf = bread(inode->dev, idx);
     assert(zbuf);
 
-    zbuf->dirty = true;
+    bdirty(zbuf, true);
 
     entry = (minix_dentry_t *)zbuf->data;
 
@@ -897,16 +969,16 @@ int minix_rmdir(inode_t *dir, char *name) {
     minix_ifree(inode->super, inode->nr);
 
     iminode->nlinks = 0;
-    inode->buf->dirty = true;
+    bdirty(inode->buf, true);
     inode->nr = 0;
 
     dminode->nlinks--;
     dir->ctime = dir->atime = dminode->mtime = sys_time();
-    dir->buf->dirty = true;
+    bdirty(dir->buf, true);
     assert(dminode->nlinks > 0);
 
     entry->nr = 0;
-    ebuf->dirty = true;
+    bdirty(ebuf, true);
     ret = 0;
 
 rollback:
@@ -965,11 +1037,11 @@ int minix_link(inode_t *odir, char *oldname, inode_t *ndir, char *newname) {
     }
 
     entry->nr = inode->nr;
-    buf->dirty = true;
+    bdirty(buf, true);
 
     minode->nlinks++;
     inode->ctime = sys_time();
-    inode->buf->dirty = true;
+    bdirty(inode->buf, true);
     ret = EOK;
 
 rollback:
@@ -1020,10 +1092,10 @@ int minix_unlink(inode_t *dir, char *name) {
     }
 
     entry->nr = 0;
-    buf->dirty = true;
+    bdirty(buf, true);
 
     minode->nlinks--;
-    inode->buf->dirty = true;
+    bdirty(inode->buf, true);
 
     if (minode->nlinks == 0) {
         minix_truncate(inode);
@@ -1061,12 +1133,17 @@ int minix_mknod(inode_t *dir, char *name, int mode, int dev) {
         goto rollback;
     }
 
-    buf->dirty = true;
+    bdirty(buf, true);
     idx_t idx = minix_ialloc(dir->super);
+    if (idx == EOF) {
+        LOGK("minix_mknod: no free inode on device %d", dir->dev);
+        return -ENOSPC;
+    }
     entry->nr = idx;
 
     inode = new_inode(dir->dev, entry->nr);
-    assert(inode);
+    if (!inode)
+        return -ENOSPC;
 
     minix_inode_t *minode = inode->desc;
 
@@ -1128,7 +1205,7 @@ int minix_mkfs(dev_t dev, int icount) {
 
     buf = bread(dev, 1);
     super->buf = buf;
-    buf->dirty = true;
+    bdirty(buf, true);
 
     // 初始化超级块
     minix_super_t *desc = (minix_super_t *)buf->data;
@@ -1151,7 +1228,7 @@ int minix_mkfs(dev_t dev, int icount) {
     for (int i = 0; i < (desc->imap_blocks + desc->zmap_blocks); i++, idx++) {
         buf = bread(dev, idx);
         assert(buf);
-        buf->dirty = true;
+        bdirty(buf, true);
         memset(buf->data, 0, BLOCK_SIZE);
         brelse(buf);
     }
@@ -1177,7 +1254,7 @@ int minix_mkfs(dev_t dev, int icount) {
     minode->nlinks = 2;                        // 一个是 '.' 一个是 name
 
     buf = bread(dev, minix_bmap(iroot, 0, true));
-    buf->dirty = true;
+    bdirty(buf, true);
 
     minix_dentry_t *entry = (minix_dentry_t *)buf->data;
     memset(entry, 0, BLOCK_SIZE);

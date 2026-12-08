@@ -119,8 +119,10 @@ static buffer_t *get_free_buffer() {
             bf = list_entry(list_popback(&free_list), buffer_t, lru_node);
             
             if (bf->dirty) {
-                // must write back first
-                bwrite(bf);
+                // must write back first; if the disk refuses, do not reuse
+                // this buffer or the only copy of the block is lost
+                if (bwrite(bf) < 0)
+                    return NULL;
             }
             hash_remove(bf);
 
@@ -168,16 +170,28 @@ buffer_t *getblk(dev_t dev, idx_t block) {
 
 buffer_t *bread(dev_t dev, idx_t block) {
     buffer_t *bf = getblk(dev, block);
-    assert(bf != NULL);
+    if (!bf)
+        return NULL;
+
     if (bf->valid)
         return bf;
 
     mutex_lock(&bf->lock);
     if (!bf->valid) {
         // read disk
-        assert(device_request(bf->dev, bf->data, BLOCK_SECS, bf->block * BLOCK_SECS, 0, REQ_READ) == 0);
+        err_t ret = device_request(bf->dev, bf->data, BLOCK_SECS, bf->block * BLOCK_SECS, 0, REQ_READ);
+        if (ret < 0) {
+            mutex_unlock(&bf->lock);
+            LOGK("bread: block %d on device %d failed: %d", bf->block, bf->dev, ret);
+            hash_remove(bf);
+            bdirty(bf, false);
+            bf->valid = false;
+            bf->count--;
+            brelse(bf);
+            return NULL;
+        }
 
-        bf->dirty = false;
+        bdirty(bf, false);
         bf->valid = true;
     }
 
@@ -186,23 +200,30 @@ buffer_t *bread(dev_t dev, idx_t block) {
 }
 
 
-void bwrite(buffer_t *bf) {
+err_t bwrite(buffer_t *bf) {
     assert(bf);
 
     mutex_lock(&bf->lock);
 
     if (!bf->dirty) {     // no need to write
         mutex_unlock(&bf->lock);
-        return;
+        return EOK;
     }
 
     // write to disk
-    assert(device_request(bf->dev, bf->data, BLOCK_SECS, bf->block * BLOCK_SECS, 0, REQ_WRITE) == 0);
+    err_t ret = device_request(bf->dev, bf->data, BLOCK_SECS, bf->block * BLOCK_SECS, 0, REQ_WRITE);
+    if (ret < 0) {
+        // keep the buffer dirty: the data on disk is stale
+        mutex_unlock(&bf->lock);
+        LOGK("bwrite: block %d on device %d failed: %d", bf->block, bf->dev, ret);
+        return -EIO;
+    }
 
     bdirty(bf, false);
     bf->valid = true;
 
     mutex_unlock(&bf->lock);
+    return EOK;
 } 
 
 
@@ -230,17 +251,23 @@ void bsync() {
     // [修改] 优化后的 sync，只处理脏链表
     buffer_t *bf = NULL;
     int flushed_count = 0; // 新增统计
+    int failed_count = 0;
     list_node_t *node = dirty_list.head.next;
     while (node != &dirty_list.head) {
         bf = list_entry(node, buffer_t, dirty_node);
         node = node->next; // 先保存下一个节点，防止 bwrite 修改链表
 
-        bwrite(bf);
-        flushed_count++;
+        if (bwrite(bf) < 0)
+            failed_count++;
+        else
+            flushed_count++;
     }
 
     if (flushed_count > 0) {
         LOGK("bsync: [Dirty List Logic] Flushed %d blocks to disk.\n", flushed_count);
+    }
+    if (failed_count > 0) {
+        LOGK("bsync: %d blocks could not be written back.\n", failed_count);
     }
 }
 

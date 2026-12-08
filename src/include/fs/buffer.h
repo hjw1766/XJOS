@@ -30,7 +30,7 @@ void bdirty(buffer_t *bf, bool dirty);
 
 buffer_t *getblk(dev_t dev, idx_t block);
 buffer_t *bread(dev_t dev, idx_t block);
-void bwrite(buffer_t *bf);
+err_t bwrite(buffer_t *bf);
 void brelse(buffer_t *bf);
 
 void buffer_init();

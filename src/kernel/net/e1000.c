@@ -566,7 +566,8 @@ void e1000_init() {
 
     // 映射物理内存区域
     e1000->membase = membar.iobase;
-    map_area(membar.iobase, membar.size);
+    if (map_area(membar.iobase, membar.size) < 0)
+        panic("e1000: cannot map mmio at 0x%x\n", membar.iobase);
 
     e1000_reset(e1000);
 

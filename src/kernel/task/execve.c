@@ -198,9 +198,11 @@ static bool elf_validate(Elf32_Ehdr *ehdr) {
     return true;
 }
 
-static void load_segment(inode_t *inode, Elf32_Phdr *phdr) {
-    assert(phdr->p_align == 0x1000);        // page aligned
-    assert((phdr->p_vaddr & 0xfff) == 0);
+static err_t load_segment(inode_t *inode, Elf32_Phdr *phdr) {
+    if (phdr->p_align != 0x1000)
+        return -ENOEXEC;
+    if ((phdr->p_vaddr & 0xfff) != 0)
+        return -ENOEXEC;
 
     u32 vaddr = phdr->p_vaddr;
 
@@ -210,8 +212,10 @@ static void load_segment(inode_t *inode, Elf32_Phdr *phdr) {
     // map pages
     for (size_t i = 0; i < count; i++) {
         u32 addr = vaddr + i * PAGE_SIZE;
-        assert(addr >= USER_EXEC_ADDR && addr < USER_MMAP_ADDR);
-        link_page(addr);
+        if (addr < USER_EXEC_ADDR || addr >= USER_MMAP_ADDR)
+            return -ENOEXEC;
+        if (link_page(addr) < 0)
+            return -ENOMEM;
     }
 
     inode->op->read(inode, (char *)vaddr, phdr->p_filesz, phdr->p_offset);
@@ -225,6 +229,8 @@ static void load_segment(inode_t *inode, Elf32_Phdr *phdr) {
         for (size_t i = 0; i < count; i++) {
             u32 addr = vaddr + i * PAGE_SIZE;
             page_entry_t *entry = get_entry_private(addr, false);
+            if (!entry)
+                return -ENOMEM;
             entry->write = false;
             entry->readonly = true;
             flush_tlb(addr);
@@ -240,15 +246,18 @@ static void load_segment(inode_t *inode, Elf32_Phdr *phdr) {
 
     // 更新进程的 end 地址，向上取整到页边界
     task->end = MAX(task->end, vaddr + count * PAGE_SIZE);
+    return EOK;
 }
 
 static u32 load_elf(inode_t *inode) {
-    link_page(USER_EXEC_ADDR); // link first page for ELF header
+    if (link_page(USER_EXEC_ADDR) < 0) // link first page for ELF header
+        return 0;
 
     int n = 0;
     // read ELF header
     n = inode->op->read(inode, (char *)USER_EXEC_ADDR, sizeof(Elf32_Ehdr), 0);
-    assert(n == sizeof(Elf32_Ehdr));
+    if (n != sizeof(Elf32_Ehdr))
+        return 0;
 
     Elf32_Ehdr *ehdr = (Elf32_Ehdr *)USER_EXEC_ADDR;
     if (!elf_validate(ehdr))
@@ -259,11 +268,11 @@ static u32 load_elf(inode_t *inode) {
     n = inode->op->read(inode, (char *)phdr, ehdr->e_phnum * ehdr->e_phentsize, ehdr->e_phoff);
 
     Elf32_Phdr *ptr = phdr;
-    for (size_t i = 0; i < ehdr->e_phnum; i++) {
+    for (size_t i = 0; i < ehdr->e_phnum; i++, ptr++) {
         if (ptr->p_type != PT_LOAD)
             continue;
-        load_segment(inode, ptr);
-        ptr++;
+        if (load_segment(inode, ptr) < 0)
+            return 0;
     }
 
     return ehdr->e_entry;

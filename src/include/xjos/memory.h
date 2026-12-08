@@ -78,13 +78,13 @@ page_entry_t *get_entry_private(u32 vaddr, bool create);
 void flush_tlb(u32 vaddr);
 
 // vaddr <-> paddr
-void link_page(u32 vaddr);
+err_t link_page(u32 vaddr);
 void unlink_page(u32 vaddr);
 
 // 映射物理内存页
-void map_page(u32 vaddr, u32 paddr);
+err_t map_page(u32 vaddr, u32 paddr);
 // 映射物理内存区域
-void map_area(u32 paddr, u32 size);
+err_t map_area(u32 paddr, u32 size);
 
 // copy pde
 page_entry_t *copy_pde();
@@ -94,6 +94,6 @@ void free_pde();
 // get vaddr's paddr
 u32 get_paddr(u32 vaddr);
 
-bool memory_access(void *vaddr, int size, bool write, bool user);
+bool memory_access(void *vaddr, size_t size, bool write, bool user);
 
 #endif /* XJOS_MEMORY_H */

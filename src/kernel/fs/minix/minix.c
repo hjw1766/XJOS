@@ -289,7 +289,7 @@ static inode_t *iget(dev_t dev, idx_t nr) {
     inode->rdev = minode->zone[0];
 
     inode->atime = sys_time();
-    inode->mtime = inode->mtime;
+    inode->mtime = minode->mtime;
     inode->ctime = minode->mtime;
 
     inode->mode = minode->mode;
@@ -518,8 +518,15 @@ int minix_readdir(inode_t *inode, dentry_t *entry, size_t count, off_t offset) {
     }
 
     entry->length = sizeof(mentry);
-    entry->namelen = strlen(mentry.name);
-    memcpy(entry->name, mentry.name, entry->namelen + 1);
+    size_t namelen = 0;
+    while (namelen < NAME_LEN && mentry.name[namelen])
+        namelen++;
+    if (namelen >= sizeof(entry->name))
+        namelen = sizeof(entry->name) - 1;
+
+    memcpy(entry->name, mentry.name, namelen);
+    entry->name[namelen] = 0;
+    entry->namelen = namelen;
     entry->nr = mentry.nr;
     return ret;
 }

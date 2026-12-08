@@ -1,142 +1,85 @@
 [org 0x7c00]
+[bits 16]
+%include "src/boot/defs.inc"
 
+; The BIOS loads this sector at 0x7c00. All it does now: read the loader
+; header from LBA 2, check that it is a valid loader image, read the rest of
+; the loader and hand over to the entry point named by the header.
+start:
+    mov ax, 3
+    int 0x10                    ; 80x25 text mode
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7c00
+    cld
 
-mov ax, 3
-int 0x10 ; al = 0x00, ah = 0x03
+    mov si, msg_boot
+    call print
 
-; init 
-mov ax, 0
-mov ds, ax
-mov es, ax
-mov ss, ax
-mov sp, 0x7c00
+    mov ecx, LOADER_LBA
+    mov bl, 1
+    mov edi, LOADER_LOAD
+    call ata_read_sectors
+    jc fail_disk
 
-; xchg bx, bx ; bochs debug
+    cmp word [LOADER_LOAD], 0x55aa
+    jne fail_loader
 
-mov si, string
-call print
+    mov ax, [LOADER_LOAD + 2]   ; sectors the header claims
+    cmp ax, 2
+    jb fail_loader
+    cmp ax, LOADER_MAX_SEC
+    ja fail_loader
+    mov si, ax
 
-; xchg bx, bx ; bochs debug
+    mov bx, ax                  ; entry must stay inside the image
+    shl bx, 9
+    mov ax, [LOADER_LOAD + 4]
+    cmp ax, bx
+    jae fail_loader
 
-mov edi, 0x1000     ; cpu -> memory 0x1000
-mov ecx, 2          ; staring sector       
-mov bl, 4           ; sector size
+    dec si
+    jz .run
+    mov ecx, LOADER_LBA + 1
+    mov bx, si
+    mov edi, LOADER_LOAD + 512
+    call ata_read_sectors
+    jc fail_disk
 
+.run:
+    mov ax, [LOADER_LOAD + 4]
+    add ax, LOADER_LOAD
+    push 0
+    push ax
+    retf
 
-
-call read_disk
-
-; 0x1000 0xaa 0x1001 0x55
-cmp word [0x1000], 0x55aa   ; small store
-; if magic number is not correct, jump to error
-jnz error
-
-; jump to kernel
-jmp 0:0x1006
-
-
-jmp $
-
+fail_disk:
+    mov si, msg_disk
+    jmp fail
+fail_loader:
+    mov si, msg_loader
+fail:
+    call print
+    jmp $
 
 print:
-    mov ah, 0x0e    ; mdoe
+    mov ah, 0x0e
 .next:
-    mov al, [ds:si]    ; mov al [ds:si]
-    cmp al, 0
+    lodsb
+    test al, al
     jz .done
-    int 0x10        ; load ax
-    inc si
+    int 0x10
     jmp .next
-
 .done:
     ret
 
+msg_boot:   db "Booting XJOS...", 0x0d, 0x0a, 0
+msg_disk:   db "Boot error: disk read failed", 0x0d, 0x0a, 0
+msg_loader: db "Boot error: bad loader header", 0x0d, 0x0a, 0
 
-read_disk:
-    mov dx, 0x1f2     ; read sector acomount
-    mov al, bl
-    out dx, al        ; al/ax/eax
+%include "src/boot/pio.asm"
 
-    ; 0 ~ 7 bits
-    inc dx ; dx + 1 = 0x1f3
-    mov al, cl
-    out dx, al
-
-    ; 8 ~ 15 bits
-    inc dx
-    shr ecx, 8
-    mov al, cl
-    out dx, al
-
-    ; 16 ~ 23 bits
-    inc dx
-    shr ecx, 8
-    mov al, cl
-    out dx, al
-
-    ; 24 ~ 27 bits
-    inc dx
-    shr ecx, 8  ; now 24 ~ 31 bits
-    and cl, 0b1111  ; set 24 ~ 27
-    mov al, 0b1110_0000 ; set 28 ~ 31
-    or al, cl
-    out dx, al  ; LBA mode
-
-    inc dx
-    mov al, 0x20    ; read command
-    out dx, al
-
-
-    xor ecx, ecx     ; clear ecx
-    mov cl, bl       ; sector size
-
-    .read:
-        push cx
-        call .waits     ; wait for disk ready
-        call .reads     ; read sector
-        pop cx
-        loop .read      ; `cx` control cycling amount
-    
-    ret
-
-    .waits:
-        mov dx, 0x1f7    ; disk status
-        .check:
-            in al, dx
-            ; delay
-            jmp $+2
-            jmp $+2
-            jmp $+2
-        
-            and al, 0b1000_1000
-            cmp al, 0b0000_1000 ; disk ready
-            jnz .check
-        ret
-
-    .reads:
-        mov dx, 0x1f0    ; data port
-        mov cx, 256      ; read 256 words (512 bytes)
-        .readw:
-            in ax, dx
-            jmp $+2
-            jmp $+2
-            jmp $+2
-            mov [edi], ax
-            add edi, 2    ; next word
-            loop .readw
-        ret
-
-
-
-string:
-    db "Booting XJOS...", 10, 13, 0  ; '\n' '\r'
-
-error:
-    mov si, .msg
-    call print
-    hlt
-    .msg db "Booting failed.", 10, 13, 0
-
-
-times 510 - ($ - $$) db 0
-db 0x55, 0xaa
+    times 510-($-$$) db 0
+    dw 0x55aa

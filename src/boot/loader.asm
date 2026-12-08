@@ -1,262 +1,344 @@
 [org 0x1000]
+[bits 16]
+%include "src/boot/defs.inc"
 
+KERNEL_SECTORS equ (KERNEL_SIZE + 511) / 512
 
-dw 0x55aa  ; assert magic number
+; Second stage, loaded at LOADER_LOAD by boot.asm.
+;
+; Header contract with boot.asm:
+;   +0  dw 0x55aa     magic
+;   +2  dw sectors    total loader sectors, must be <= LOADER_MAX_SEC
+;   +4  dw entry      entry offset, added to LOADER_LOAD
+;   +6  dw 0          reserved
+;   +8  dd KERNEL_SIZE  bytes of build/system.bin (from the makefile)
+header:
+    dw 0x55aa
+    dw (loader_end - $$ + 511) / 512
+    dw (loader_entry - $$)
+    dw 0
+    dd KERNEL_SIZE
 
-kernel_size: dd KERNEL_SIZE
+loader_entry:
+    mov ax, 3
+    int 0x10
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, (BOOT_STACK_TOP & 0xFFFF)   ; real-mode view, ss=0
+    cld
 
-
-
-
-
-mov si, string
-call print
-
-
-detect_memory:
-    xor ebx, ebx
-
-    mov ax, 0
-    mov es, ax      ; ARDS buffer, return info es:di pointer
-    mov edi, ards_buffer
-
-    ; 16bits machine use 32bits, add 0x66
-    mov edx, 0x534d4150  ; 'SMAP'  start accept
-
-.next:
-    ; mode
-    mov eax, 0xe820
-    mov ecx, 20       ; words
-
-    int 0x15            ; BIOS interrupt
-
-    jc error            ; if cf = 1
-
-    add di, cx         ; move pointer to next entry
-    inc dword [ards_count]  ; 32bits dword
-
-    cmp ebx, 0          ; if ebx = 0, end of table
-    jnz .next
-
-    mov si, detecting
+    mov si, msg_loader
     call print
 
-    jmp prepare_protected_mode  ; jump to protected mode
+    call a20_enable
+    jc a20_fail
 
+    call detect_memory
+    jc mem_fail
+
+    mov si, msg_ok
+    call print
+    jmp to_protected
+
+a20_fail:
+    mov si, msg_a20
+    jmp die16
+mem_fail:
+    mov si, msg_mem
+die16:
+    call print
+    hlt
+    jmp $
 
 print:
-    mov ah, 0x0e    ; mdoe
+    mov ah, 0x0e
 .next:
-    mov al, [ds:si]    ; mov al [ds:si]
-    cmp al, 0
+    lodsb
+    test al, al
     jz .done
-    int 0x10        ; load ax
-    inc si
+    int 0x10
     jmp .next
-
 .done:
     ret
 
-string:
-    db "Loading XJOS...", 10, 13, 0
-
-detecting:
-    db "Detecting Memory Loading Successfully...", 10, 13, 0
-
-
-error:
-    mov si, .msg
-    call print
-    hlt
-    .msg db  "Loading failed.", 10, 13, 0
-
-
-prepare_protected_mode:
-    
-    cli; off interrupt
-
-    ; turn on 0x92
+; Gate A20 through the fast port, then ask the BIOS, then verify by watching
+; for an alias between 0x000500 and 0x100500.
+a20_enable:
     in al, 0x92
-    or al, 0b10
+    or al, 0b0000_0010
+    and al, 0b1111_1110
     out 0x92, al
 
-    lgdt [gdt_ptr]   ; load gdt
+    mov ax, 0x2401
+    int 0x15
 
-    ; startup protected mode
+    push ds
+    push es
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov word [es:0x0500], 0x0000
+    mov ax, 0xFFFF
+    mov ds, ax
+    mov word [ds:0x0510], 0xFFFF
+    xor ax, ax
+    mov ds, ax
+    cmp word [es:0x0500], 0xFFFF
+    pop es
+    pop ds
+    je .off
+    clc
+    ret
+.off:
+    stc
+    ret
+
+; E820: entries are 20 bytes, written to ARDS_BUF_ADDR, count capped at
+; ARDS_MAX. Some BIOSes signal the end with CF, others with EBX == 0.
+detect_memory:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push es
+    push di
+
+    xor ax, ax
+    mov es, ax
+    xor ebx, ebx
+    xor ecx, ecx
+    mov di, ARDS_BUF_ADDR
+    mov dword [ards_count], 0
+    mov edx, 0x534d4150
+
+.next:
+    mov eax, 0xE820
+    mov ecx, 20
+    int 0x15
+    jc .done
+    cmp eax, 0x534d4150
+    jne .fail
+
+    inc dword [ards_count]
+    cmp dword [ards_count], ARDS_MAX
+    ja .fail
+    add di, 20
+    test ebx, ebx
+    jz .done
+    jmp .next
+
+.done:
+    pop di
+    pop es
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    clc
+    ret
+.fail:
+    pop di
+    pop es
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    stc
+    ret
+
+to_protected:
+    cli
+    lgdt [gdt_ptr]
     mov eax, cr0
     or eax, 1
     mov cr0, eax
+    jmp dword CODE_SEL:protected_mode
 
-    ; dword 4 bytes (32bits)
-    jmp dword code_selector:protected_mode
-    ; code_selector: 0x08
+gdt_ptr:
+    dw gdt_limit
+    dd gdt_base
+gdt_base:
+    dq 0                        ; null descriptor
+gdt_code:
+    dw memory_limit & 0xffff
+    dw 0x0000
+    db 0x00
+    db 0b1001_1010              ; present, ring0, code, readable
+    db 0b1100_1111              ; 4K granularity, 32-bit
+    db 0x00
+gdt_data:
+    dw memory_limit & 0xffff
+    dw 0x0000
+    db 0x00
+    db 0b1001_0010              ; present, ring0, data, writable
+    db 0b1100_1111
+    db 0x00
+gdt_limit equ $ - gdt_base - 1
+memory_limit equ ((1024 * 1024 * 1024 * 4) / (1024 * 4)) - 1
 
 [bits 32]
+%include "src/boot/pio.asm"
+
 protected_mode:
-    mov ax, data_selector
+    mov ax, DATA_SEL
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
     mov ss, ax
+    mov esp, BOOT_STACK_TOP
 
-    mov esp, 0x10000  ; stack pointer
+    call idt_install            ; fail loudly if nothing else is up yet
+    call load_kernel
+    call build_boot_info
 
-    sub esp, 4 * 3 ; reserve space for 3 args
-    mov dword [esp], 0
-    mov dword [esp + 4], 10
-    mov dword [esp + 8], 0x10000
-    BLOCK_SIZE equ 200
+    mov ebx, BOOT_INFO_ADDR
+    mov eax, KERNEL_LOAD
+    push CODE_SEL
+    push eax
+    retf
 
-.read_block:
-    mov edi, [esp + 8]
-    mov ecx, [esp + 4]
-    mov bl, BLOCK_SIZE
-    
-    call read_disk
+; Install IDT_ENTRIES ring-0 interrupt gates that all point at their own stub.
+idt_install:
+    push eax
+    push ecx
+    push esi
 
-    add dword [esp + 8], BLOCK_SIZE * 512
-    add dword [esp + 4], BLOCK_SIZE
+    mov esi, isr_table
+    xor ecx, ecx
+.build:
+    mov eax, [esi + ecx * 4]
+    mov [IDT_ADDR + ecx * 8 + 0], ax
+    mov word [IDT_ADDR + ecx * 8 + 2], CODE_SEL
+    mov byte [IDT_ADDR + ecx * 8 + 4], 0
+    mov byte [IDT_ADDR + ecx * 8 + 5], 0x8e
+    shr eax, 16
+    mov [IDT_ADDR + ecx * 8 + 6], ax
+    inc ecx
+    cmp ecx, IDT_ENTRIES
+    jb .build
 
-    mov eax, [kernel_size]
-    add dword [esp], BLOCK_SIZE * 512
-    cmp dword [esp], eax
+    mov word [idt_descriptor], IDT_ENTRIES * 8 - 1
+    mov dword [idt_descriptor + 2], IDT_ADDR
+    lidt [idt_descriptor]
 
-    jl .read_block
-
-    mov eax, 0x20250901 ; magic number
-    mov ebx, ards_count
-
-    ; jump to kernel
-    jmp dword code_selector:0x10000
-
-    ; hlt
-    ud2
-
-jmp $
-
-
-read_disk:
-    mov dx, 0x1f2     ; read sector acomount
-    mov al, bl
-    out dx, al        ; al/ax/eax
-
-    ; 0 ~ 7 bits
-    inc dx ; dx + 1 = 0x1f3
-    mov al, cl
-    out dx, al
-
-    ; 8 ~ 15 bits
-    inc dx
-    shr ecx, 8
-    mov al, cl
-    out dx, al
-
-    ; 16 ~ 23 bits
-    inc dx
-    shr ecx, 8
-    mov al, cl
-    out dx, al
-
-    ; 24 ~ 27 bits
-    inc dx
-    shr ecx, 8  ; now 24 ~ 31 bits
-    and cl, 0b1111  ; set 24 ~ 27
-    mov al, 0b1110_0000 ; set 28 ~ 31
-    or al, cl
-    out dx, al  ; LBA mode
-
-    inc dx
-    mov al, 0x20    ; read command
-    out dx, al
-
-
-    xor ecx, ecx     ; clear ecx
-    mov cl, bl       ; sector size
-
-    .read:
-        push cx
-        call .waits     ; wait for disk ready
-        call .reads     ; read sector
-        pop cx
-        loop .read      ; `cx` control cycling amount
-    
+    pop esi
+    pop ecx
+    pop eax
     ret
 
-    .waits:
-        mov dx, 0x1f7    ; disk status
-        .check:
-            in al, dx
-            ; delay
-            jmp $+2
-            jmp $+2
-            jmp $+2
-        
-            and al, 0b1000_1000
-            cmp al, 0b0000_1000 ; disk ready
-            jnz .check
-        ret
+%assign v 0
+%rep IDT_ENTRIES
+isr_ %+ v:
+    push v
+    jmp early_int
+%assign v v + 1
+%endrep
 
-    .reads:
-        mov dx, 0x1f0    ; data port
-        mov cx, 256      ; read 256 words (512 bytes)
-        .readw:
-            in ax, dx
-            jmp $+2
-            jmp $+2
-            jmp $+2
-            mov [edi], ax
-            add edi, 2    ; next word
-            loop .readw
-        ret
+isr_table:
+%assign v 0
+%rep IDT_ENTRIES
+    dd isr_ %+ v
+%assign v v + 1
+%endrep
 
+; No IDT existed before this point; if anything faults while the kernel is
+; being loaded, say so on the VGA text buffer and stop instead of triple
+; faulting into a silent reboot.
+early_int:
+    pop eax                     ; vector
+    mov ebx, 0xB8000
+    mov word [ebx + 0], 0x4F45
+    mov word [ebx + 2], 0x4F41
+    mov word [ebx + 4], 0x4F52
+    mov word [ebx + 6], 0x4F4C
+    mov word [ebx + 8], 0x4F59
+    mov word [ebx + 10], 0x4F20
+    mov word [ebx + 12], 0x4F45
+    mov word [ebx + 14], 0x4F58
+    mov word [ebx + 16], 0x4F43
+    mov word [ebx + 18], 0x4F20
+    mov ecx, eax
+    shr al, 4
+    call .hex
+    mov word [ebx + 20], ax
+    mov eax, ecx
+    and al, 0x0f
+    call .hex
+    mov word [ebx + 22], ax
+    jmp .halt
+.hex:
+    and eax, 0x0f
+    add eax, '0'
+    cmp eax, '9'
+    jbe .digit
+    add eax, 7
+.digit:
+    or eax, 0x4F00
+    ret
+.halt:
+    cli
+    hlt
+    jmp .halt
 
-code_selector equ (1 << 3) ; 0x08
-data_selector equ (2 << 3) ; 0x10
+; Read KERNEL_SECTORS sectors starting at KERNEL_LBA to KERNEL_LOAD, in
+; blocks of at most KERNEL_BLOCK sectors, without over-reading the image.
+load_kernel:
+    mov dword [io_lba], KERNEL_LBA
+    mov dword [io_remaining], KERNEL_SECTORS
+    mov edi, KERNEL_LOAD
+.loop:
+    mov eax, [io_remaining]
+    test eax, eax
+    jz .done
 
-memory_base equ 0   ; memory base address
-memory_limit equ ((1024 * 1024 * 1024 * 4) / (1024 * 4)) - 1 ; memory limit address (20bits)
+    mov ebx, KERNEL_BLOCK
+    cmp eax, ebx
+    jae .go
+    mov ebx, eax
+.go:
+    mov ecx, [io_lba]
+    call ata_read_sectors
+    jc .fail
 
+    add [io_lba], ebx           ; ata_read_sectors keeps EBX
+    sub [io_remaining], ebx
+    jmp .loop
+.done:
+    ret
+.fail:
+    mov ebx, 0xB8000
+    mov word [ebx + 0], 0x4F45  ; E
+    mov word [ebx + 2], 0x4F52  ; R
+    mov word [ebx + 4], 0x4F52  ; R
+    cli
+    hlt
+    jmp $
 
-; bochs gdtr 0x100F0(0x17) gdt_base((gdt_end - gdt_base) - 1)
-gdt_ptr:
-    dw (gdt_end - gdt_base) - 1   ; limit 0 ~ 15bits
-    dd gdt_base   ; int base
+build_boot_info:
+    mov dword [BOOT_INFO_ADDR + 0], BOOT_MAGIC
+    mov dword [BOOT_INFO_ADDR + 4], BOOT_VERSION
+    mov dword [BOOT_INFO_ADDR + 8], ARDS_BUF_ADDR
+    mov eax, [ards_count]
+    mov [BOOT_INFO_ADDR + 12], eax
+    mov dword [BOOT_INFO_ADDR + 16], KERNEL_LOAD
+    mov dword [BOOT_INFO_ADDR + 20], KERNEL_SIZE
+    mov dword [BOOT_INFO_ADDR + 24], KERNEL_SECTORS
+    mov eax, (loader_end - $$ + 511) / 512
+    mov [BOOT_INFO_ADDR + 28], eax
+    ret
 
-gdt_base:
-    dd 0, 0         ; null code selector 4 bytes, null data selector 4 bytes
-gdt_code:
-    dw memory_limit & 0xffff   ; segmet limit low 0 ~ 15bits
-    dw memory_base & 0xffff    ; base address low 0 ~ 15bits
-    db (memory_base >> 16) & 0xff   ; base address high 16 ~ 23bits
-    
-    ; exist - DLP - S - code - C - R - A 
-    ; P | DPL(2bits) | S | TYPE | C/E | R/W | A |
-    db 0b_1_00_1_1_0_1_0 
+ards_count:     dd 0
+io_lba:         dd 0
+io_remaining:   dd 0
+idt_descriptor: dw 0
+                dd 0
 
-    ; 4k - 32bits - no_64 - available - limit 16 ~ 19bits
-    db 0b1_1_0_0_0000 | (memory_limit >> 16) & 0xf
-    
-    ; base address high 24 ~ 31bits
-    db (memory_base >> 24) & 0xff
+loader_end:
 
-gdt_data:
-    dw memory_limit & 0xffff   ; segmet limit low 0 ~ 15bits
-    dw memory_base & 0xffff    ; base address low 0 ~ 15bits
-    db (memory_base >> 16) & 0xff   ; base address high 16 ~ 23bits
-    
-    ; exist - DLP - S - data - E(up) - W - A 
-    ; P | DPL(2bits) | S | TYPE | C/E | R/W | A |
-    db 0b_1_00_1_0_0_1_0 
-
-    ; 4k - 32bits - no_64 - available - limit 16 ~ 19bits
-    db 0b1_1_0_0_0000 | (memory_limit >> 16) & 0xf
-    
-    ; base address high 24 ~ 31bits
-    db (memory_base >> 24) & 0xff
-
-gdt_end:
-
-ards_count:
-    dd 0
-ards_buffer:    ; get ARDS structure, ARDS is a structure to describe memory map 
+msg_loader: db "Loading XJOS...", 0x0d, 0x0a, 0
+msg_ok:     db "Entering protected mode...", 0x0d, 0x0a, 0
+msg_a20:    db "Boot error: A20 gate is closed", 0x0d, 0x0a, 0
+msg_mem:    db "Boot error: E820 memory map unusable", 0x0d, 0x0a, 0

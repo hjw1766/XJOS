@@ -9,7 +9,7 @@
 #include <xjos/syscall_nr.h>
 #include <fs/fs.h>
 #include <xjos/printk.h>
-
+#include <xjos/boot_info.h>
 
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
 
@@ -71,27 +71,32 @@ static u32 free_pages = 0;     // free memory pages
 #define used_pages (total_pages - free_pages)   // used memory pages
 
 
-void memory_init(u32 magic, u32 addr) {
+void memory_init(boot_info_t *info) {
     u32 count;
-
     ards_t *ptr;
 
-    // check magic number
-    if (magic == XJOS_MAGIC) {
-        count = *(u32*)addr;    // 4 bytes count
-        ptr = (ards_t*)(addr + 4);  // +4 bytes pointer to ards_t array
+    // validate the boot contract before trusting any of its fields
+    if (!info || info->magic != BOOT_MAGIC || info->version != BOOT_VERSION)
+        panic("Memory init failed: bad boot_info (magic 0x%p version %d)\n",
+            info ? (u32)info->magic : 0, info ? (int)info->version : -1);
 
-        for (int i = 0; i < count; i++, ptr++) {
-            LOGK("Memory base 0x%p size 0x%p type %d\n",
-                (u32)ptr->base, (u32)ptr->size, (u32)ptr->type);
-            // find max valid memory zone
-            if (ptr->type == ZONE_VALID && ptr->size > memory_size) {
-                memory_base = (u32)ptr->base;
-                memory_size = (u32)ptr->size;
-            }
+    count = info->ards_count;
+    if (count > ARDS_MAX)
+        count = ARDS_MAX;
+    ptr = (ards_t *)info->ards_addr;
+
+    LOGK("Kernel 0x%p size 0x%p (%d sectors), loader %d sectors\n",
+        (u32)info->kernel_start, (u32)info->kernel_size,
+        (int)info->kernel_sectors, (int)info->loader_sectors);
+
+    for (u32 i = 0; i < count; i++, ptr++) {
+        LOGK("Memory base 0x%p size 0x%p type %d\n",
+            (u32)ptr->base, (u32)ptr->size, (u32)ptr->type);
+        // find max valid memory zone
+        if (ptr->type == ZONE_VALID && ptr->size > memory_size) {
+            memory_base = (u32)ptr->base;
+            memory_size = (u32)ptr->size;
         }
-    } else {
-        panic("Memory init failed: invalid magic number, 0x%p\n", (u32)magic);
     }
 
     LOGK("ARDS count %d\n", count);
@@ -410,7 +415,7 @@ static void reset_page(bitmap_t *map, u32 addr, u32 count) {
 u32 alloc_kpage(u32 count) {
     assert(count > 0);
 
-    idx_t vaddr = scan_page(&kernel_map, count);
+    idx_t vaddr = scan_page(&kernel_map, count); LOGK("kpage %p x%d", vaddr, count);
     MM_TRACEK("Alloc kernel pages 0x%p count %d\n", vaddr, count);
     memset((void*)vaddr, 0, count * PAGE_SIZE);
     return vaddr;
@@ -440,6 +445,7 @@ void link_page(u32 vaddr) {
     }
 
     u32 paddr = get_page();     // data page
+    LOGK("get_page %p", paddr);
     entry_init(entry, IDX(paddr));
     flush_tlb(vaddr);
 

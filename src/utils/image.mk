@@ -4,6 +4,9 @@ BUSYBOX_APPLETS ?= ls cat echo env sh
 # Kept below the first partition (LBA 2048) and below loader.asm's BLOCK_SIZE loop limits.
 KERNEL_MAX_SECTORS ?= 1000
 
+# Sectors the loader may occupy; boot.asm refuses a header claiming more.
+LOADER_MAX_SECTORS ?= 12
+
 .NOTPARALLEL: image $(BUILD_DIR)/master.img $(BUILD_DIR)/slave.img
 
 # MUSIC:= $(SRC_DIR)/utils/KN.mp3
@@ -30,8 +33,19 @@ $(BUILD_DIR)/master.img: $(BUILD_DIR)/boot/boot.bin \
 # write boot.bin
 	dd if=$(BUILD_DIR)/boot/boot.bin of=$@ bs=512 count=1 conv=notrunc
 
-# write loader.bin
-	dd if=$(BUILD_DIR)/boot/loader.bin of=$@ bs=512 count=4 seek=2 conv=notrunc
+# write loader.bin: its size decides how many sectors boot.asm must read
+	@size=$$(stat -c%s "$(BUILD_DIR)/boot/boot.bin"); \
+	if [ "$$size" -gt 512 ]; then \
+		echo "ERROR: boot.bin is $$size bytes, must stay within the 512-byte boot sector."; \
+		exit 1; \
+	fi; \
+	lsize=$$(stat -c%s "$(BUILD_DIR)/boot/loader.bin"); \
+	lsecs=$$(( (lsize + 511) / 512 )); \
+	if [ "$$lsecs" -lt 1 ] || [ "$$lsecs" -gt $(LOADER_MAX_SECTORS) ]; then \
+		echo "ERROR: loader.bin is $$lsize bytes ($$lsecs sectors), limit is $(LOADER_MAX_SECTORS) sectors."; \
+		exit 1; \
+	fi; \
+	dd if=$(BUILD_DIR)/boot/loader.bin of=$@ bs=512 count=$$lsecs seek=2 conv=notrunc
 
 # test system.bin fits in the sectors reserved for it (keep in sync with the dd below)
 	@size=$$(stat -c%s "$(BUILD_DIR)/system.bin"); \

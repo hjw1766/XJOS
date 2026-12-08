@@ -27,8 +27,9 @@ $(BUILD_DIR)/master.img: $(BUILD_DIR)/boot/boot.bin \
 # 	$(BUILD_DIR)/mono.wav \
 # 	$(BUILD_DIR)/stereo.wav \
 	
-# create 16M disk image
-	yes | bximage -q -hd=16 -func=create -sectsize=512 -imgmode=flat $@
+# create a blank 16M disk image; bximage is not packaged on every distro
+	rm -f $@
+	truncate -s 16M $@
 
 # write boot.bin
 	dd if=$(BUILD_DIR)/boot/boot.bin of=$@ bs=512 count=1 conv=notrunc
@@ -116,8 +117,9 @@ $(BUILD_DIR)/master.img: $(BUILD_DIR)/boot/boot.bin \
 $(BUILD_DIR)/slave.img: \
 	$(SRC_DIR)/utils/slave.sfdisk
 
-# create 32M disk image
-	yes | bximage -q -hd=32 -func=create -sectsize=512 -imgmode=flat $@
+# create a blank 32M disk image
+	rm -f $@
+	truncate -s 32M $@
 
 # part
 	sfdisk $@ < $(SRC_DIR)/utils/slave.sfdisk

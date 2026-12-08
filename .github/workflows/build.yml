@@ -16,7 +16,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential nasm gcc-multilib qemu-system-x86 util-linux python3
+            build-essential nasm gcc-multilib qemu-system-x86 \
+            util-linux fdisk python3
 
       - name: Build image
         run: make

@@ -404,8 +404,14 @@ static void execute(int argc, char *argv[]) {
             }
 
             // in -> input_fd, out -> pipefd[1]
-                pid_t pid = lookup_and_spawn(current_cmd, input_fd, pipefd[1], error_fd, &pgid);
-                if (pid > 0) pids[pid_count++] = pid;
+            pid_t pid = lookup_and_spawn(current_cmd, input_fd, pipefd[1], error_fd, &pgid);
+            if (pid > 0) pids[pid_count++] = pid;
+
+            // the shell must not keep either end of the pipe: an open write
+            // end in the parent would keep the next reader waiting for ever
+            close(pipefd[1]);
+            if (input_fd != STDIN_FILENO)
+                close(input_fd);
 
             input_fd = pipefd[0];
 
@@ -420,6 +426,8 @@ static void execute(int argc, char *argv[]) {
     if (current_cmd[0] != NULL) {
         pid_t pid = lookup_and_spawn(current_cmd, input_fd, final_out, error_fd, &pgid);
         if (pid > 0) pids[pid_count++] = pid;
+        if (input_fd != STDIN_FILENO)
+            close(input_fd);
     }
 
     // 6. wait for all child processes

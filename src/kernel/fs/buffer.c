@@ -27,6 +27,11 @@ static list_t free_list;    // cache free list(LRU)
 static list_t dirty_list;   // cache dirty list [新增: 脏缓冲链表]
 static list_t wait_list;    // wait list
 
+// one lock for the cache structures: hash buckets, free/dirty/wait lists and
+// the reference counts that decide which list a buffer sits on.  It is never
+// held while waiting for a task or for disk I/O.
+static mutex_t cache_lock;
+
 /**
  * hash function
  */
@@ -142,6 +147,8 @@ static buffer_t *get_free_buffer() {
  */
 
 buffer_t *getblk(dev_t dev, idx_t block) {
+    mutex_lock(&cache_lock);
+
     buffer_t *bf = get_from_hash_table(dev, block);
     if (bf) {
         // cache hit
@@ -150,11 +157,18 @@ buffer_t *getblk(dev_t dev, idx_t block) {
             // 被复用
             list_remove(&bf->lru_node);
         }
+        mutex_unlock(&cache_lock);
         return bf;
     }
 
-    // cache miss
+    mutex_unlock(&cache_lock);
+
+    // cache miss: get_free_buffer() may sleep on wait_list, so the cache lock
+    // must not be held here
     bf = get_free_buffer();
+    if (!bf)
+        return NULL;
+
     assert(bf->count == 0);
     assert(bf->dirty == false);
 
@@ -162,7 +176,9 @@ buffer_t *getblk(dev_t dev, idx_t block) {
     bf->dev = dev;
     bf->block = block;
 
+    mutex_lock(&cache_lock);
     hash_insert(bf);
+    mutex_unlock(&cache_lock);
 
     return bf;
 }
@@ -230,7 +246,9 @@ err_t bwrite(buffer_t *bf) {
 void brelse(buffer_t *bf) {
     if (!bf)
         return;
-    
+
+    mutex_lock(&cache_lock);
+
     bf->count--;
     assert(bf->count >= 0);
 
@@ -244,6 +262,8 @@ void brelse(buffer_t *bf) {
             task_unblock(task, EOK);
         }
     }
+
+    mutex_unlock(&cache_lock);
 }
 
 
@@ -273,8 +293,12 @@ void bsync() {
 
 
 void bdirty(buffer_t *bf, bool dirty) {
-    if (bf->dirty == dirty)
+    mutex_lock(&cache_lock);
+
+    if (bf->dirty == dirty) {
+        mutex_unlock(&cache_lock);
         return;
+    }
 
     if (dirty) {
         // 变脏
@@ -289,6 +313,8 @@ void bdirty(buffer_t *bf, bool dirty) {
         }
     }
     bf->dirty = dirty;
+
+    mutex_unlock(&cache_lock);
 }
 
 
@@ -298,6 +324,8 @@ void bdirty(buffer_t *bf, bool dirty) {
 
 void buffer_init() {
     LOGK("buffer_init: init...\n");
+
+    mutex_init(&cache_lock);
 
     list_init(&free_list);
     list_init(&dirty_list); // [新增] 初始化脏链表

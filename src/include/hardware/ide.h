@@ -70,7 +70,6 @@ typedef struct ide_ctrl_t {
     ide_disk_t *active;             // current select disk
     u8 devsel;                      // cached HDDEVSEL value
     u8 control;                     // control Byte
-    task_t *waiter;                 // waiting task
     ide_prd_t prd;                  // Physical Region Descriptor
 }ide_ctrl_t;
 

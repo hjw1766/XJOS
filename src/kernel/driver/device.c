@@ -38,10 +38,20 @@ int device_ioctl(dev_t dev, int cmd, void *args, int flags) {
 }
 
 
+// A partition device maps lba 0 to its first sector; the request path adds the
+// partition start, so the direct path (minix_read on a block device) must too.
+static idx_t device_part_start(device_t *device) {
+    if (!device->ops.ioctl)
+        return 0;
+
+    idx_t start = device->ops.ioctl(device->ptr, DEV_CMD_SECTOR_START, 0, 0);
+    return start > 0 ? start : 0;
+}
+
 int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
     device_t *device = device_get(dev);
     if (device->ops.read) {
-        return device->ops.read(device->ptr, buf, count, idx, flags);
+        return device->ops.read(device->ptr, buf, count, idx + device_part_start(device), flags);
     }
 
     LOGK("read of device %d not implemented!!!\n");
@@ -52,7 +62,7 @@ int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
 int device_write(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
     device_t *device = device_get(dev);
     if (device->ops.write) {
-        return device->ops.write(device->ptr, buf, count, idx, flags);
+        return device->ops.write(device->ptr, buf, count, idx + device_part_start(device), flags);
     }
     
     LOGK("write of device %d not implemented!!!\n", dev);

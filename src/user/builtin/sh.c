@@ -322,10 +322,11 @@ static void builtin_help(int argc, char *argv[]) {
 
 
 static void builtin_cd(int argc, char *argv[]) {
-    if (argc < 2) return;   // todo cd ~
+    // no argument goes home, which is the root of this system
+    char *path = (argc < 2) ? "/" : argv[1];
 
-    if (chdir(argv[1]) < 0) {
-        printf("cd: %s: No such file or directory\n", argv[1]);
+    if (chdir(path) < 0) {
+        printf("cd: %s: No such file or directory\n", path);
     }
 }
 

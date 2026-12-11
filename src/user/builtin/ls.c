@@ -129,8 +129,20 @@ int cmd_ls(int argc, char **argv, char **envp) {
             continue;
         }
 
+        // stat the entry inside the directory being listed, not the entry
+        // name relative to the current directory
+        char full[512];
+        int plen = strlen(path);
+        int nlen = strlen(entry.name);
+        if (plen + nlen + 2 > (int)sizeof(full))
+            continue;
+        if (path[plen - 1] == '/')
+            sprintf(full, "%s%s", path, entry.name);
+        else
+            sprintf(full, "%s/%s", path, entry.name);
+
         stat_t statbuf;
-        if (stat(entry.name, &statbuf) < 0)
+        if (stat(full, &statbuf) < 0)
             continue;
 
         parsemode(statbuf.mode, buf);

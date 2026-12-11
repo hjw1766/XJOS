@@ -162,6 +162,17 @@ typedef struct ide_params_t
 
 ide_ctrl_t controllers[IDE_CTRL_NR];
 
+// A command completes exactly once: an IRQ marks it done and records the
+// status register, or the caller times out. Checking `done` before sleeping
+// closes the window where the interrupt lands before the task blocks.
+typedef struct ide_completion_t {
+    task_t *waiter;
+    bool done;
+    u8 status;
+} ide_completion_t;
+
+static ide_completion_t completions[IDE_CTRL_NR];
+
 static int ide_reset_controller(ide_ctrl_t *ctrl);
 
 static void ide_clear_waiter(ide_ctrl_t *ctrl, task_t *task) {
@@ -201,6 +212,14 @@ static void ide_handler(int vector) {
     // clear IRQ
     u8 state = inb(ctrl->iobase + IDE_STATUS);
     MM_TRACEK("harddisk interrupt vector %d state 0x%x\n", vector, state);
+
+    ide_completion_t *comp = &completions[vector - IRQ_HARDDISK - 0x20];
+    if (comp->waiter) {
+        comp->status = state;
+        comp->done = true;
+        if (comp->waiter->state == TASK_BLOCKED)
+            task_unblock(comp->waiter, EOK);
+    }
 
     if (ctrl->waiter) {
         // have process waiter
@@ -363,13 +382,26 @@ int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
 
     ide_select_sector(disk, lba, count);
 
-    outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_READ);
-    
     task_t *task = running_task();
+    ide_completion_t *comp = &completions[ctrl - controllers];
+
+    // arm the completion before the command: the IRQ may land before we sleep
+    comp->waiter = task;
+    comp->done = false;
+    comp->status = 0;
+
+    outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_READ);
+
     for (size_t i = 0; i < count; i++) {
-        ctrl->waiter = task;
-        if ((ret = task_block(task, NULL, TASK_BLOCKED, IDE_TIMEOUT)) < EOK)
+        if (!comp->done) {
+            if ((ret = task_block(task, NULL, TASK_BLOCKED, IDE_TIMEOUT)) < EOK)
+                goto rollback;
+        }
+        if (comp->done && (comp->status & (IDE_SR_ERR | IDE_SR_DWF))) {
+            ret = -EIO;
             goto rollback;
+        }
+        comp->done = false;
 
         // DRQ, cpu ready to receive data
         if ((ret = ide_busy_wait(ctrl, IDE_SR_DRQ, IDE_TIMEOUT)) < EOK)
@@ -381,6 +413,7 @@ int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
     ret = EOK;
 
 rollback:
+    comp->waiter = NULL;
     ide_clear_waiter(ctrl, task);
     mutex_unlock(&ctrl->lock);
 

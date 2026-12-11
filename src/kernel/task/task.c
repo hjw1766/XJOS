@@ -139,9 +139,9 @@ void task_unblock(task_t *task, int reason) {
 }
 
 void task_yield() {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
     schedule();
-    set_interrupt_state(intr);
+    irqrestore(intr);
 }
 
 bool _inline task_leader(task_t *task) {

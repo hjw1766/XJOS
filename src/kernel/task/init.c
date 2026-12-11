@@ -74,12 +74,12 @@ void init_thread() {
 
 
 void sync_thread() {
-    set_interrupt_state(true);
+    irqrestore(true);
     while (true) {
-        bool intr = interrupt_disable();
+        irqsave_t intr = irqsave();
         if (task_sync_done)
             bsync();
         task_sleep(5000); // every 5 seconds
-        set_interrupt_state(intr);
+        irqrestore(intr);
     }
 }

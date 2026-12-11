@@ -2,7 +2,6 @@
 #include <hardware/io.h>
 #include <xjos/assert.h>
 #include <xjos/debug.h>
-#include <xjos/spinlock.h>
 #include <xjos/task.h>
 #include <xjos/fifo.h>
 #include <drivers/device.h>
@@ -20,7 +19,6 @@
 #define KEYBOARD_CMD_LED 0xED // set LED status
 #define KEYBOARD_CMD_ACK 0xFA // ACK
 
-static spinlock_t lock;
 static task_t *waiter;  // wait task
 
 #define BUFFER_SIZE 64
@@ -359,7 +357,7 @@ void keyboard_handler(int vector) {
 u32 keyboard_read(void *dev, char *buffer, u32 count) {
     int nr = 0;
     while (nr < count) {
-        bool intr = interrupt_disable();
+        irqsave_t intr = irqsave();
 
         while (fifo_empty(&fifo)) {
             waiter = running_task();
@@ -368,13 +366,13 @@ u32 keyboard_read(void *dev, char *buffer, u32 count) {
             task_t *current = running_task();
             // check signal
             if (current->signal & ~current->blocked) {
-                set_interrupt_state(intr);
+                irqrestore(intr);
                 return nr > 0 ? nr : -EINTR; // if already read some data, return the count, otherwise return -EINTR
             }
         }
         buffer[nr++] = fifo_get(&fifo);
 
-        set_interrupt_state(intr);
+        irqrestore(intr);
 
         if (fifo_empty(&fifo))
             break; // no more data, return what we have read so far
@@ -401,7 +399,6 @@ void keyboard_init() {
     extcode_state = false;
 
     fifo_init(&fifo, buffer, BUFFER_SIZE);
-    spin_init(&lock, "keyboard");
     waiter = NULL;
     
     set_leds();

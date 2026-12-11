@@ -80,6 +80,12 @@ void set_interrupt_handler(u32 irq, handler_t handler);
 void set_interrupt_mask(u32 irq, bool enable);
 void set_exception_handler(u32 intr, handler_t handler);
 
+// Interrupt state token: save before touching shared state, restore after.
+typedef bool irqsave_t;
+
+irqsave_t irqsave(void);                    // disable IRQs, return prior state
+void irqrestore(irqsave_t state);           // restore the state saved by irqsave()
+
 bool interrupt_disable();                   // clear IF flag
 bool get_interrupt_state();                 // get IF flag
 void set_interrupt_state(bool state);       // set IF flag

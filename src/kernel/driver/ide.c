@@ -175,11 +175,6 @@ static ide_completion_t completions[IDE_CTRL_NR];
 
 static int ide_reset_controller(ide_ctrl_t *ctrl);
 
-static void ide_clear_waiter(ide_ctrl_t *ctrl, task_t *task) {
-    if (ctrl->waiter == task)
-        ctrl->waiter = NULL;
-}
-
 static bool ide_legacy_compat_mode(pci_device_t *device) {
     u8 prog_if = device->classcode & 0xFF;
     return !(prog_if & (PCI_IDE_PROGIF_PRIMARY_NATIVE | PCI_IDE_PROGIF_SECONDARY_NATIVE));
@@ -219,14 +214,6 @@ static void ide_handler(int vector) {
         comp->done = true;
         if (comp->waiter->state == TASK_BLOCKED)
             task_unblock(comp->waiter, EOK);
-    }
-
-    if (ctrl->waiter) {
-        // have process waiter
-        task_t *task = ctrl->waiter;
-        ctrl->waiter = NULL;
-        if (task->state == TASK_BLOCKED)
-            task_unblock(task, EOK);
     }
 }
 
@@ -414,7 +401,6 @@ int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
 
 rollback:
     comp->waiter = NULL;
-    ide_clear_waiter(ctrl, task);
     mutex_unlock(&ctrl->lock);
 
     return ret;
@@ -475,7 +461,6 @@ int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
 
 rollback:
     comp->waiter = NULL;
-    ide_clear_waiter(ctrl, task);
     mutex_unlock(&ctrl->lock);
 
     return ret;
@@ -583,6 +568,7 @@ static err_t ide_dma_transfer(ide_disk_t *disk, void *buf, u8 count, idx_t lba, 
     err_t stop_ret = EOK;
     ide_ctrl_t *ctrl = disk->ctrl;
     task_t *task = running_task();
+    ide_completion_t *comp = &completions[ctrl - controllers];
     bool dma_started = false;
 
     mutex_lock(&ctrl->lock);
@@ -592,7 +578,7 @@ static err_t ide_dma_transfer(ide_disk_t *disk, void *buf, u8 count, idx_t lba, 
         goto rollback;
     }
 
-    if (ctrl->waiter) {
+    if (comp->waiter) {
         ret = -EBUSY;
         goto rollback;
     }
@@ -605,7 +591,10 @@ static err_t ide_dma_transfer(ide_disk_t *disk, void *buf, u8 count, idx_t lba, 
     if ((ret = ide_setup_dma(ctrl, bm_cmd, buf, count * SECTOR_SIZE)) < EOK)
         goto rollback;
 
-    ctrl->waiter = task;
+    // arm the completion before the command: the IRQ may land before we sleep
+    comp->waiter = task;
+    comp->done = false;
+    comp->status = 0;
 
     // 选择扇区
     ide_select_sector(disk, lba, count);
@@ -620,13 +609,22 @@ static err_t ide_dma_transfer(ide_disk_t *disk, void *buf, u8 count, idx_t lba, 
         goto rollback;
     }
 
+    if (!comp->done) {
+        ret = -EIO; // completion never fired
+        goto rollback;
+    }
+    if (comp->status & (IDE_SR_ERR | IDE_SR_DWF)) {
+        ret = -EIO;
+        goto rollback;
+    }
+
     stop_ret = ide_stop_dma(ctrl);
     dma_started = false;
     if (stop_ret < EOK)
         ret = stop_ret;
 
 rollback:
-    ide_clear_waiter(ctrl, task);
+    comp->waiter = NULL;
     if (dma_started) {
         stop_ret = ide_stop_dma(ctrl);
         if (ret == EOK && stop_ret < EOK)
@@ -842,7 +840,6 @@ static void ide_ctrl_init() {
         mutex_init(&ctrl->lock);
         ctrl->active = NULL;
         ctrl->devsel = 0xFF;
-        ctrl->waiter = NULL;
         ctrl->iotype = iotype;
         ctrl->bmbase = bmbase + cidx * 8; // 每个控制器占用 8 字节的总线主控寄存器空间
 

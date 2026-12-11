@@ -56,8 +56,15 @@ int sys_signal(int sig, int handler, int restorer) {
 // 注册信号处理函数 (更通用的接口，支持更多选项)
 int sys_sigaction(int sig, sigaction_t *action, sigaction_t *oldaction) {
     if (sig < MINSIG || sig > MAXSIG || sig == SIGKILL)
-        return EOF;
-    
+        return -EINVAL;
+
+    if (!action)
+        return -EINVAL;
+    if (!memory_access(action, sizeof(sigaction_t), false, true))
+        return -EFAULT;
+    if (oldaction && !memory_access(oldaction, sizeof(sigaction_t), true, true))
+        return -EFAULT;
+
     task_t *task = running_task();
     sigaction_t *ptr = &task->actions[sig - 1];
     if (oldaction)

@@ -381,9 +381,9 @@ static int minix_read(inode_t *inode, char *data, int len, off_t offset) {
     else if (ISBLK(minode->mode)) {
         if (!minode->zone[0])
             return -ENODEV;
-        if (len % BLOCK_SIZE)
+        if (len % SECTOR_SIZE)
             return -EINVAL;
-        err_t err = device_read(minode->zone[0], data, len / BLOCK_SIZE, offset / BLOCK_SIZE, 0);
+        err_t err = device_read(minode->zone[0], data, len / SECTOR_SIZE, offset / SECTOR_SIZE, 0);
         return err ? err : len;
     }
 
@@ -452,9 +452,9 @@ static int minix_write(inode_t *inode, char *data, int len, off_t offset) {
     else if (ISBLK(minode->mode)) {
         if (!minode->zone[0])
             return -ENODEV;
-        if (len % BLOCK_SIZE)
+        if (len % SECTOR_SIZE)
             return -EINVAL;
-        err_t err = device_write(minode->zone[0], data, len / BLOCK_SIZE, offset / BLOCK_SIZE, 0);
+        err_t err = device_write(minode->zone[0], data, len / SECTOR_SIZE, offset / SECTOR_SIZE, 0);
         return err ? err : len;
     }
 

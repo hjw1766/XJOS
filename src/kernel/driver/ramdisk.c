@@ -38,7 +38,8 @@ int ramdisk_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
         return -EINVAL;
     void *addr = disk->start + lba * SECTOR_SIZE;
     u32 len = count * SECTOR_SIZE;
-    assert(((u32)addr + len) < ((u32)disk->start + disk->size));
+    if ((u32)addr + len > (u32)disk->start + disk->size)
+        return -EIO;
     memcpy(buf, addr, len);
     return EOK;
 }
@@ -49,7 +50,8 @@ int ramdisk_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
         return -EINVAL;
     void *addr = disk->start + lba * SECTOR_SIZE;
     u32 len = count * SECTOR_SIZE;
-    assert(((u32)addr + len) < ((u32)disk->start + disk->size));
+    if ((u32)addr + len > (u32)disk->start + disk->size)
+        return -EIO;
     memcpy(addr, buf, len);
     return EOK;
 }

@@ -317,11 +317,15 @@ int sys_recvmsg(int fd, msghdr_t *msg, u32 flags) {
     if (!s)
         return -EINVAL;
 
+    int ret = iovec_check_user(msg, true);
+    if (ret < EOK)
+        return ret;
+
     msghdr_t m;
     memcpy(&m, msg, sizeof(msghdr_t));
     m.iov = iovec_dup(msg->iov, msg->iovlen);
 
-    int ret = iovec_check(m.iov, m.iovlen, true);
+    ret = iovec_check(m.iov, m.iovlen, true);
     if (ret < EOK)
         return ret;
 
@@ -365,11 +369,15 @@ int sys_sendmsg(int fd, msghdr_t *msg, u32 flags) {
     if (!s)
         return -EINVAL;
 
+    int ret = iovec_check_user(msg, false);
+    if (ret < EOK)
+        return ret;
+
     msghdr_t m;
     memcpy(&m, msg, sizeof(msghdr_t));
     m.iov = iovec_dup(msg->iov, msg->iovlen);
 
-    int ret = iovec_check(m.iov, m.iovlen, false);
+    ret = iovec_check(m.iov, m.iovlen, false);
     if (ret < EOK)
         return ret;
 

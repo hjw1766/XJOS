@@ -171,9 +171,11 @@ void _inline sched_enqueue_task(task_t *task) {
  * @brief (Public API) Wakes up a task, applies bonus, and enqueues.
  */
 void sched_wakeup_task(task_t *task) {
-    // Apply "sleeper fairness" bonus
+    // Apply "sleeper fairness" bonus.  This is the only place it is applied:
+    // task_unblock() used to apply the same correction a second time.
     u32 gran_ms = SCHED_WAKEUP_GRAN_MS;
-    u64 bonus = ((u64)gran_ms * NICE_0_WEIGHT) / task->weight;
+    u32 weight = task->weight ? task->weight : 1;
+    u64 bonus = ((u64)gran_ms * NICE_0_WEIGHT) / weight;
     if (task->vruntime > bonus) {
         task->vruntime -= bonus;
     } else {

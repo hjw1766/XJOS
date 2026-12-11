@@ -132,10 +132,7 @@ void task_unblock(task_t *task, int reason) {
     task->status = reason;
     task->state = TASK_READY;
 
-    // CFS 唤醒补偿: 防止睡眠太久的任务获得过多的时间片打击当前任务
-    u64 bonus = ((u64)SCHED_WAKEUP_GRAN_MS * NICE_0_WEIGHT) / (task->weight ? task->weight : 1);
-    if (task->vruntime > bonus) task->vruntime -= bonus;
-    else task->vruntime = 0;
+    // the sleeper-fairness bonus is applied once, inside sched_wakeup_task()
 
     assert(task->state != TASK_RUNNING);
     sched_wakeup_task(task);

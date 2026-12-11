@@ -206,6 +206,16 @@ void interrupt_init() {
 }
 
 
+irqsave_t irqsave(void) {
+    return interrupt_disable();
+}
+
+
+void irqrestore(irqsave_t state) {
+    set_interrupt_state(state);
+}
+
+
 bool interrupt_disable() {
     asm volatile(
         "pushfl\n"

@@ -545,7 +545,7 @@ static _inline void state_csi(console_t *con, char ch) {
 }
 
 int console_write(console_t *con, char *buf, u32 count) {
-    bool intr = interrupt_disable(); // 禁止中断
+    irqsave_t intr = irqsave(); // 禁止中断
 
     // console_t *con = &console;
     char ch;
@@ -578,7 +578,7 @@ int console_write(console_t *con, char *buf, u32 count) {
     }
     set_cursor(con);
     // 恢复中断
-    set_interrupt_state(intr);
+    irqrestore(intr);
     return nr;
 }
 

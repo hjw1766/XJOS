@@ -11,7 +11,7 @@ void mutex_init(mutex_t *lock) {
 
 
 void mutex_lock(mutex_t *lock) {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
 
     // try get lock
     task_t *current = running_task();
@@ -25,12 +25,12 @@ void mutex_lock(mutex_t *lock) {
         lock->repeat++;       // ref count
     }
 
-    set_interrupt_state(intr);
+    irqrestore(intr);
 }
 
 
 void mutex_unlock(mutex_t *lock) {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
 
     task_t *current = running_task();
 
@@ -46,5 +46,5 @@ void mutex_unlock(mutex_t *lock) {
         sem_post(&lock->sem);
     }
 
-    set_interrupt_state(intr);
+    irqrestore(intr);
 }

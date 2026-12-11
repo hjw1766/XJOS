@@ -210,14 +210,14 @@ static void fd_result(floppy_t *fd, bool sensei) {
 }
 
 static void fd_motor_on(floppy_t *fd) {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
 
     if (fd->timer) {
         timer_put(fd->timer);
         fd->timer = NULL;
     }
 
-    set_interrupt_state(intr);
+    irqrestore(intr);
 
     if (fd->motor != MOTOR_OFF) {
         fd->motor = MOTOR_ON;
@@ -242,7 +242,7 @@ static void fd_motor_timeout(timer_t *timer) {
 }
 
 static void fd_motor_off(floppy_t *fd) {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
 
     if (fd->motor == MOTOR_ON) {
         LOGK("floppy motor off delay\n");
@@ -254,7 +254,7 @@ static void fd_motor_off(floppy_t *fd) {
         timer_update(fd->timer, FDC_MOTOR_TIMEOUT);
     }
 
-    set_interrupt_state(intr);
+    irqrestore(intr);
 }
 
 // 重新校正，将磁道归零

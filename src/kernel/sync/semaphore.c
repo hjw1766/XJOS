@@ -16,7 +16,7 @@ void sem_init(semaphore_t *sem) {
 
 
 void sem_wait(semaphore_t *sem) {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
 
     task_t *current = running_task();
 
@@ -29,12 +29,12 @@ void sem_wait(semaphore_t *sem) {
     assert(sem->value == 0);
 
     // task wakeup
-    set_interrupt_state(intr);
+    irqrestore(intr);
 }
 
 
 void sem_post(semaphore_t *sem) {
-    bool intr = interrupt_disable();
+    irqsave_t intr = irqsave();
 
     assert(sem->value == 0);
 
@@ -49,5 +49,5 @@ void sem_post(semaphore_t *sem) {
         task_yield();
     }
 
-    set_interrupt_state(intr);
+    irqrestore(intr);
 }

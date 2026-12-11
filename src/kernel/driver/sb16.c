@@ -212,5 +212,6 @@ void sb16_init() {
     set_interrupt_handler(IRQ_SB16, sb_handler);
     set_interrupt_mask(IRQ_SB16, true);
 
-    device_install(DEV_CHAR, DEV_SB16, sb, "sb16", 0, sb16_ioctl, NULL, sb16_write);
+    device_install(DEV_CHAR, DEV_SB16, sb, "sb16", 0,
+        &(device_ops_t){(int (*)(void *, int, void *, int))sb16_ioctl, NULL, (int (*)(void *, void *, size_t, idx_t, int))sb16_write});
 }

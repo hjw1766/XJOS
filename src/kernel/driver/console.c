@@ -615,5 +615,5 @@ void console_init() {
     device_install(
         DEV_CHAR, DEV_CONSOLE,
         con, "console", 0,
-        NULL, NULL, console_write_wrapper);
+        &(device_ops_t){NULL, NULL, (int (*)(void *, void *, size_t, idx_t, int))console_write_wrapper});
 }

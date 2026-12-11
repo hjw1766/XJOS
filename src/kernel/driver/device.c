@@ -29,8 +29,8 @@ static device_t *get_null_device() {
 
 int device_ioctl(dev_t dev, int cmd, void *args, int flags) {
     device_t *device = device_get(dev);
-    if (device->ioctl) {
-        return device->ioctl(device->ptr, cmd, args, flags);
+    if (device->ops.ioctl) {
+        return device->ops.ioctl(device->ptr, cmd, args, flags);
     }
 
     LOGK("ioctl of device %d not implemented!!!\n");
@@ -40,8 +40,8 @@ int device_ioctl(dev_t dev, int cmd, void *args, int flags) {
 
 int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
     device_t *device = device_get(dev);
-    if (device->read) {
-        return device->read(device->ptr, buf, count, idx, flags);
+    if (device->ops.read) {
+        return device->ops.read(device->ptr, buf, count, idx, flags);
     }
 
     LOGK("read of device %d not implemented!!!\n");
@@ -51,8 +51,8 @@ int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
 
 int device_write(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
     device_t *device = device_get(dev);
-    if (device->write) {
-        return device->write(device->ptr, buf, count, idx, flags);
+    if (device->ops.write) {
+        return device->ops.write(device->ptr, buf, count, idx, flags);
     }
     
     LOGK("write of device %d not implemented!!!\n", dev);
@@ -63,7 +63,7 @@ int device_write(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
 dev_t device_install(
     int type, int subtype,
     void *ptr, char *name, dev_t parent,
-    void *ioctl, void *read, void *write) {
+    device_ops_t *ops) {
     device_t *device = get_null_device();
     device->ptr = ptr;
     device->parent = parent;
@@ -71,9 +71,8 @@ dev_t device_install(
     device->subtype = subtype;
     strlcpy(device->name, name, NAMELEN);   // strlcpy maybe truncate 
     
-    device->ioctl = ioctl;
-    device->read = read;
-    device->write = write;
+    if (ops)
+        device->ops = *ops;
     return device->dev;  
 }
 
@@ -87,9 +86,7 @@ void device_init() {
         device->subtype = DEV_NULL;
         device->dev = i;
         device->parent = 0;
-        device->ioctl = NULL;
-        device->read = NULL;
-        device->write = NULL;
+        memset(&device->ops, 0, sizeof(device->ops));
 
         list_init(&device->request_list);
         device->direct = DIRECT_UP;

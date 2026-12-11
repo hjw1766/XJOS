@@ -104,5 +104,5 @@ void tty_init() {
     tty->wdev = device->dev;
 
     device_install(DEV_CHAR, DEV_TTY, tty, "tty",
-        0, tty_ioctl, tty_read, tty_write);
+        0, &(device_ops_t){(int (*)(void *, int, void *, int))tty_ioctl, (int (*)(void *, void *, size_t, idx_t, int))tty_read, (int (*)(void *, void *, size_t, idx_t, int))tty_write});
 }

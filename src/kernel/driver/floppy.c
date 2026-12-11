@@ -480,5 +480,10 @@ void floppy_init() {
 
     device_install(
         DEV_BLOCK, DEV_FLOPPY, fd, fd->name, 0,
-        fd_ioctl, fd_read, fd_write);
+        // floppy uses its own narrower signatures; keep the call ABI it had
+        // before the ops struct existed
+        &(device_ops_t){
+            (int (*)(void *, int, void *, int))fd_ioctl,
+            (int (*)(void *, void *, size_t, idx_t, int))fd_read,
+            (int (*)(void *, void *, size_t, idx_t, int))fd_write});
 }

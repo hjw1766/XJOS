@@ -61,6 +61,6 @@ void ramdisk_init() {
         ramdisk->size = size;
         sprintf(name, "md%c", i + 'a');
         device_install(DEV_BLOCK, DEV_RAMDISK, ramdisk, name, 0,
-            ramdisk_ioctl, ramdisk_read, ramdisk_write);
+            &(device_ops_t){(int (*)(void *, int, void *, int))ramdisk_ioctl, (int (*)(void *, void *, size_t, idx_t, int))ramdisk_read, (int (*)(void *, void *, size_t, idx_t, int))ramdisk_write});
     }
 }

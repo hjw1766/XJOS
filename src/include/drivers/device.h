@@ -41,6 +41,12 @@ enum device_cmd_t {
 #define DIRECT_DOWN 1
 
 // block device request
+typedef struct device_ops_t {
+    int (*ioctl)(void *dev, int cmd, void *args, int flags);
+    int (*read)(void *dev, void *buf, size_t count, idx_t idx, int flags);
+    int (*write)(void *dev, void *buf, size_t count, idx_t idx, int flags);
+} device_ops_t;
+
 typedef struct request_t {
     dev_t dev;
     u32 type;
@@ -63,20 +69,18 @@ typedef struct device_t {
     list_t request_list;    // block dev req list
     bool direct;          // block dev direct up/down
 
-    // device control
-    int (*ioctl)(void *dev, int cmd, void *args, int flags);
-    // read
-    int (*read)(void *dev, void *buf, size_t count, idx_t idx, int flags); 
-    // write
-    int (*write)(void *dev, void *buf, size_t count, idx_t idx, int flags);
+    // driver entry points, all optional
+    device_ops_t ops;
 }device_t;
+
+
 
 
 // install
 dev_t device_install(
     int type, int subtype,
     void *ptr, char *name, dev_t parent,
-    void *ioctl, void *read, void *write);
+    device_ops_t *ops);
 
 // According to subtype find the device
 device_t *device_find(int subtype, idx_t idx);

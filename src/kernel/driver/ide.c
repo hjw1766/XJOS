@@ -850,18 +850,22 @@ static void ide_install() {
             if (disk->interface == IDE_INTERFACE_ATA) {
                 dev_t dev = device_install(
                     DEV_BLOCK, DEV_IDE_DISK, 
-                    disk, disk->name, 0, 
-                    ide_pio_ioctl, read,
-                    write);
+                    disk, disk->name, 0,
+                    &(device_ops_t){
+                        (int (*)(void *, int, void *, int))ide_pio_ioctl,
+                        (int (*)(void *, void *, size_t, idx_t, int))read,
+                        (int (*)(void *, void *, size_t, idx_t, int))write});
             
             for (size_t i = 0; i < IDE_PART_NR; i++) {
                 ide_part_t *part = &disk->parts[i];
                 if (!part->count)
                     continue;
                 device_install(DEV_BLOCK, DEV_IDE_PART, 
-                    part, part->name, dev, 
-                    ide_pio_part_ioctl, ide_pio_part_read, 
-                    ide_pio_part_wrtie);
+                    part, part->name, dev,
+                    &(device_ops_t){
+                        (int (*)(void *, int, void *, int))ide_pio_part_ioctl,
+                        (int (*)(void *, void *, size_t, idx_t, int))ide_pio_part_read,
+                        (int (*)(void *, void *, size_t, idx_t, int))ide_pio_part_wrtie});
             }     
         }
         }

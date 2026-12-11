@@ -410,6 +410,6 @@ void keyboard_init() {
     set_interrupt_mask(IRQ_KEYBOARD, true);
 
     device_install(DEV_CHAR, DEV_KEYBOARD, 
-        NULL, "keyboard", 0, NULL, 
-        keyboard_wrapper, NULL);
+        NULL, "keyboard", 0,
+        &(device_ops_t){NULL, (int (*)(void *, void *, size_t, idx_t, int))keyboard_wrapper, NULL});
 }

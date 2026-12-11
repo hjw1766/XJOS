@@ -172,8 +172,7 @@ void serial_init() {
         device_install(
             DEV_CHAR, DEV_SERIAL, 
             serial, name, 0,
-            NULL, serial_read, serial_write  
-        );
+            &(device_ops_t){NULL, (int (*)(void *, void *, size_t, idx_t, int))serial_read, (int (*)(void *, void *, size_t, idx_t, int))serial_write});
         LOGK("Serial 0x%x init...\n", serial->iobase);
     }
 }

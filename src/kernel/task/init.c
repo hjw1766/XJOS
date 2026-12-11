@@ -26,7 +26,6 @@ extern void inode_init();
 extern void pipe_init();
 extern void minix_init();
 extern void super_init(); 
-extern void dcache_init();
 extern void dev_init();
 
 static volatile bool task_sync_done = false;
@@ -51,7 +50,6 @@ void init_thread() {
     minix_init();    // 初始化 minix 文件系统
     pipe_init();     // 初始化管道
     super_init();    // 初始化并挂载超级块 (解析磁盘上的文件系统结构)
-    dcache_init();     // 初始化目录项缓存 (依赖超级块和 inode)
 
     // 4. 上层设备文件抽象初始化
 

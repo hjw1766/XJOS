@@ -98,19 +98,6 @@ typedef struct dentry_t {
     char name[MAXNAMELEN]; // file name
 } dentry_t;
 
-typedef struct dcache_entry_t {
-    list_node_t hnode; // hash table node
-    list_node_t lru_node;   // lru list node
-    idx_t nr;
-    // struct inode_t *dir;  dont need dir pointer
-
-    dev_t dev;    // parent device number
-    idx_t p_nr;  // parent inode number
-
-    char name[MAXNAMELEN + 1];
-    u32 hash;        // name hash value
-} dcache_entry_t;
-
 typedef struct file_t {
     inode_t *inode;     // file inode
     u32 count;          // reference count
@@ -168,9 +155,6 @@ inode_t *fit_inode(inode_t *inode);
 
 super_t *get_free_super();
 
-void dcache_init();
-idx_t dcache_lookup(struct inode_t *dir, const char *name, size_t len);
-void dcache_add(struct inode_t *dir, const char *name, size_t len, idx_t nr);
 
 inode_t *named(char *pathname, char **next); // get pathname parent dir inode
 inode_t *namei(char *pathname);              // get pathname inode

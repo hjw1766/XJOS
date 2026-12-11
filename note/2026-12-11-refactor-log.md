@@ -54,10 +54,33 @@
 
 已验证：`make` 无错误、`make check`（无头启动 + `ls` 探针）PASS、`make fscheck`（guest 内建/读/删/同步脚本）PASS、宿主机 mount 校验镜像内容一致。
 
-已知限制（不阻塞定版，记录在案）：
-- IDE 的写路径与 DMA 路径仍在用旧的 `ctrl->waiter`；读路径已改为完成对象。
-- `ide.c` 尚未拆成 ata/pio/dma 三个文件（884 行），IRQ 状态码只在读路径上传播。
-- 块设备 ops 的 `count` 以扇区为单位且上限 255。
+已知限制（`2026-12-11` 收尾更新）：
+
+已解决：
+- IDE 读、写、DMA 三条路径统一走 `ide_completion_t`：命令前 arm，IRQ 记录状态，
+  超时和 ERR/DWF 都返回 `-EIO`；`ide_ctrl_t.waiter` 已删除（`b3b526c`、`cf5c4cc`）。
+- `ide.c` 拆为 `ide_core.c`（IRQ/reset/identify/分区/init）、`ide_pio.c`（PIO 与块设备
+  回调）、`ide_dma.c`（总线主控/PRD/UDMA）和 `ide_internal.h`（`b24ef29`）。
+- 块设备请求不再受 255 扇区限制：PIO 读写按命令上限自动分片（`fbd5027`）。
+- busybox 增加 `touch`、`wc`、`head`：客态实测 `wc /hello.txt` → `1 2 14`、
+  `head -n 1` → `hello xjos!!!`、`touch` 建空文件成功。
+
+仍存在：
+- DMA 路径在测试盘上不会被走到（`make check/fscheck` 用 PIO），只有编译级验证。
 - 网络栈是 demo 级（ARP/IP/ICMP/UDP + socket 壳），无 TCP。
-- CI 工作流只在 ubuntu:24.04 容器里验证过，未在真实 runner 上跑过。
-- 用户态 busybox 命令集有限。
+- CI 工作流只在 `ubuntu:24.04` 容器里验证过，未在真实 runner 上跑过；
+  容器无 KVM 时启动很慢，60s 超时可能不够。
+- 用户态命令集仍有限（无 `cp`/`mv`/`grep`/`ps` 等）。
+
+## 2026-12-11 续：收尾
+
+`refactor` 分支在定版之后继续推进（仅本分支，未合并、未动 `main`）：
+
+- `b3b526c` PIO 写路径改用完成对象；
+- `cf5c4cc` DMA 并入同一个完成对象，删除 `ide_ctrl_t.waiter` 与 `ide_clear_waiter()`；
+- `b24ef29` 拆分 `ide.c` → core / pio / dma / internal header；
+- `fbd5027` 大块传输按 255 扇区分片；
+- busybox 新增 `touch` / `wc` / `head`。
+
+验证：`make clean && make` 无错误，`make check` PASS（3.6s），`make fscheck` PASS，
+客态脚本另外覆盖 `touch`/`wc`/`head` 并在宿主机 mount 校验产物。

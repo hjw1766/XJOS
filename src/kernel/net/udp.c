@@ -102,7 +102,7 @@ static udp_pcb_t *find_udp_pcb(ip_addr_t raddr, u16 rport, ip_addr_t laddr, u16 
     list_t *list = &udp_pcb_list;
     for (list_node_t *node = list->head.next; node != &list->head; node = node->next) {
         udp_pcb_t *pcb = element_entry(udp_pcb_t, node, node);
-        if (pcb->rport != rport)
+        if (pcb->rport && pcb->rport != rport)
             continue;
         if (pcb->lport != lport)
             continue;

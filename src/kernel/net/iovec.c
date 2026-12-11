@@ -40,7 +40,7 @@ err_t iovec_check_user(msghdr_t *msg, int write) {
         return -EINVAL;
     if (msg->iovlen > 0 && !memory_access(msg->iov, msg->iovlen * sizeof(iovec_t), false, true))
         return -EFAULT;
-    if (msg->namelen > 0 && !memory_access(msg->name, msg->namelen, true, true))
+    if (msg->namelen > 0 && !memory_access(msg->name, msg->namelen, write, true))
         return -EFAULT;
     return EOK;
 }

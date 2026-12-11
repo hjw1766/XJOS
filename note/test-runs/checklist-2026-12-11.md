@@ -6,7 +6,7 @@
 ## 0. 硬性前置
 
 - [ ] `git status --short` 为空，`build/` 不在版本控制内
-- [ ] 远端工具链固定：gcc 16.2.1 / ld 2.47 / nasm 3.02 / qemu 10.2
+- [ ] 远端工具链固定：gcc 16.2.1 / ld 2.47 / nasm 3.02 / qemu 11.1.3
 - [ ] 本地与远端工作树一致（`git fetch && git rev-parse HEAD` 相等）
 
 ## 1. 自动化门禁（必须全绿）
@@ -18,7 +18,7 @@ make fscheck                # PASS: guest fs script clean
 make check LDFLAGS='<去掉 -z noseparate-code>'   # 必须报清晰错误并退出非 0（负向门禁）
 ```
 
-- [ ] 镜像布局未变：`readelf -l build/kernel.elf` 只有 1 个 LOAD，`0x10000` RWX
+- [ ] 镜像布局未变：`readelf -l build/kernel.bin` 只有 1 个 LOAD，`0x10000` RWX
 - [ ] `build/system.bin` < 512000 字节且 `loader.bin` < 2048 字节
 
 ## 2. 启动链
@@ -62,7 +62,7 @@ make check LDFLAGS='<去掉 -z noseparate-code>'   # 必须报清晰错误并退
 - [ ] 目录：mkdir/rmdir/chdir/getcwd，`rmdir` 后宿主挂载无残留项
 - [ ] 路径：`/a/b/../b/file`、`.`、`..`、根目录 `..`、跨挂载点 `..`
 - [ ] `unlink` 仍打开的文件：写入可见，关闭后释放
-- [ ] 打开文件上限：打开 64 个后第 65 个 `-EMFILE`，关闭后可用
+- [ ] 打开文件上限：`TASK_FILE_NR=16`（fd 3..15 共 13 个），第 14 个 `-EMFILE`，关闭后可用
 - [ ] 满盘：填满分区后 `write` 返回 `-ENOSPC`，不 panic，`ls` 仍可用
 - [ ] `ls -l` 权限/属主/大小正确；`stat` 设备节点
 - [ ] `sync` 后断电模拟（直接 quit QEMU）→ 再次启动数据仍在

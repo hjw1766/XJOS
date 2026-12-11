@@ -45,6 +45,10 @@ qemu: $(IMAGES) netup
 check: $(IMAGES)
 	@python3 tools/smoke.py --build $(BUILD_DIR)
 
+.PHONY: fscheck
+fscheck: $(IMAGES)
+	@python3 tools/fscheck.py
+
 .PHONY: qemug
 qemug: $(IMAGES) netup
 	$(QEMU) $(QEMU_DISK) $(QEMU_DEBUG)

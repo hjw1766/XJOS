@@ -441,25 +441,40 @@ int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
     if((ret = ide_busy_wait(ctrl, IDE_SR_DRDY, IDE_TIMEOUT)) < EOK)
         goto rollback;
     ide_select_sector(disk, lba, count);
-    outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_WRITE);
 
     task_t *task = running_task();
+    ide_completion_t *comp = &completions[ctrl - controllers];
+
+    // arm the completion before the command: the IRQ may land before we sleep
+    comp->waiter = task;
+    comp->done = false;
+    comp->status = 0;
+
+    outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_WRITE);
+
     for (size_t i = 0; i < count; i++) {
-        
-        u32 offset = ((u32)buf + i * SECTOR_SIZE);
-        ide_pio_write_sector(disk, (u16 *)offset);
-        
-        ctrl->waiter = task;
-        if ((ret = task_block(task, NULL, TASK_BLOCKED, IDE_TIMEOUT)) < EOK)
+        // DRQ: the drive is ready for this sector
+        if ((ret = ide_busy_wait(ctrl, IDE_SR_DRQ, IDE_TIMEOUT)) < EOK)
             goto rollback;
 
-        // wait for BSY = 1
-        if ((ret = ide_busy_wait(ctrl, IDE_SR_NULL, IDE_TIMEOUT)) < EOK)
+        comp->done = false;
+        u32 offset = ((u32)buf + i * SECTOR_SIZE);
+        ide_pio_write_sector(disk, (u16 *)offset);
+
+        // block until the drive reports the block has been written
+        if (!comp->done) {
+            if ((ret = task_block(task, NULL, TASK_BLOCKED, IDE_TIMEOUT)) < EOK)
+                goto rollback;
+        }
+        if (comp->status & (IDE_SR_ERR | IDE_SR_DWF)) {
+            ret = -EIO;
             goto rollback;
+        }
     }
     ret = EOK;
 
-rollback:    
+rollback:
+    comp->waiter = NULL;
     ide_clear_waiter(ctrl, task);
     mutex_unlock(&ctrl->lock);
 

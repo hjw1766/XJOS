@@ -109,6 +109,7 @@ typedef struct socket_op_t {
 void socket_register_op(socktype_t type, socket_op_t *op);
 
 err_t iovec_check(iovec_t *iov, int iovlen, int write);
+err_t iovec_check_user(msghdr_t *msg, int write);
 size_t iovec_size(iovec_t *iov, int iovlen);
 iovec_t *iovec_dup(iovec_t *iov, int iovlen);
 int iovec_read(iovec_t *iov, int iovlen, char *buf, size_t count);

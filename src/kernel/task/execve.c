@@ -253,15 +253,32 @@ static err_t load_segment(inode_t *inode, Elf32_Phdr *phdr) {
     return EOK;
 }
 
+// Validate the ELF header from the file before the old image is torn down.
+static int elf_precheck(inode_t *inode) {
+    u32 page = alloc_kpage(1);
+    int n = inode->op->read(inode, (char *)page, sizeof(Elf32_Ehdr), 0);
+    int ret = -ENOEXEC;
+
+    if (n == (int)sizeof(Elf32_Ehdr)) {
+        Elf32_Ehdr *ehdr = (Elf32_Ehdr *)page;
+        if (elf_validate(ehdr) &&
+            ehdr->e_phnum * ehdr->e_phentsize <= PAGE_SIZE - sizeof(Elf32_Ehdr))
+            ret = EOK;
+    }
+
+    free_kpage(page, 1);
+    return ret;
+}
+
 static u32 load_elf(inode_t *inode) {
     if (link_page(USER_EXEC_ADDR) < 0) // link first page for ELF header
-        return 0;
+        return EOF;
 
     int n = 0;
     // read ELF header
     n = inode->op->read(inode, (char *)USER_EXEC_ADDR, sizeof(Elf32_Ehdr), 0);
     if (n != sizeof(Elf32_Ehdr))
-        return 0;
+        return EOF;
 
     Elf32_Ehdr *ehdr = (Elf32_Ehdr *)USER_EXEC_ADDR;
     if (!elf_validate(ehdr))
@@ -282,7 +299,7 @@ static u32 load_elf(inode_t *inode) {
         if (ptr->p_type != PT_LOAD)
             continue;
         if (load_segment(inode, ptr) < 0)
-            return 0;
+            return EOF;
     }
 
     return ehdr->e_entry;
@@ -407,6 +424,11 @@ int sys_execve(char *filename, char *argv[], char *envp[]) {
     u32 top = copy_argv_envp(filename, argv, envp);
     if (!top) {
         ret = -E2BIG;
+        goto rollback;
+    }
+
+    if (elf_precheck(inode) < EOK) {
+        ret = -ENOEXEC;
         goto rollback;
     }
 

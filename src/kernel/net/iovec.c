@@ -5,19 +5,18 @@
 #include <xjos/memory.h>
 
 
+// Validate the buffers an iovec array points at. The array itself may live in
+// kernel memory (sys_sendto builds one on the stack), so it must not be checked
+// as user memory here; use iovec_check_user() for arrays that come from user.
 err_t iovec_check(iovec_t *iov, int iovlen, int write) {
     if (!iov)
-        return -EFAULT;   
+        return -EFAULT;
     if (iovlen < 0)
         return -EINVAL;
 
     bool user = true;
     if (running_task()->uid == KERNEL_USER)
         user = false;
-
-    // I/O 向量可访问
-    if (!memory_access(iov, iovlen * sizeof(iovec_t), false, user))
-        return -EFAULT;
 
     for (; iovlen > 0; iov++, iovlen--) {
         if (iov->size <= 0)
@@ -28,6 +27,21 @@ err_t iovec_check(iovec_t *iov, int iovlen, int write) {
             return -EFAULT;
     }
 
+    return EOK;
+}
+
+// Validate a user supplied msghdr and its iovec array before copying it in.
+err_t iovec_check_user(msghdr_t *msg, int write) {
+    if (!msg)
+        return -EFAULT;
+    if (!memory_access(msg, sizeof(msghdr_t), false, true))
+        return -EFAULT;
+    if (msg->iovlen < 0)
+        return -EINVAL;
+    if (msg->iovlen > 0 && !memory_access(msg->iov, msg->iovlen * sizeof(iovec_t), false, true))
+        return -EFAULT;
+    if (msg->namelen > 0 && !memory_access(msg->name, msg->namelen, true, true))
+        return -EFAULT;
     return EOK;
 }
 

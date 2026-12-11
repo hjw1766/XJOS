@@ -7,8 +7,28 @@
 
 extern void sys_close(fd_t fd);
 
+// Reject paths the VFS cannot represent before any lookup happens.
+static err_t path_check(char *path) {
+    if (!path)
+        return -EFAULT;
+
+    int total = 0, comp = 0;
+    for (char *p = path; *p; p++) {
+        if (++total > MAX_PATH_LEN)
+            return -ENAMETOOLONG;
+        if (*p == '/')
+            comp = 0;
+        else if (++comp > 14)   // minix NAME_LEN
+            return -ENAMETOOLONG;
+    }
+    return EOK;
+}
+
 fd_t sys_open(char *filename, int flags, int mode)
 {
+    err_t perr = path_check(filename);
+    if (perr < EOK)
+        return perr;
     char *next;
     inode_t *dir = NULL;
 
@@ -55,6 +75,9 @@ rollback:
 
 int sys_creat(char *filename, int mode)
 {
+    err_t perr = path_check(filename);
+    if (perr < EOK)
+        return perr;
     return sys_open(filename, O_CREAT | O_TRUNC, mode);
 }
 
@@ -200,6 +223,9 @@ fd_t sys_dup2(fd_t oldfd, fd_t newfd)
 
 int sys_stat(char *filename, stat_t *statbuf)
 {
+    err_t perr = path_check(filename);
+    if (perr < EOK)
+        return perr;
     inode_t *inode = namei(filename);
     if (!inode)
         return -ENOENT;
@@ -340,6 +366,9 @@ err_t abspath(char *pwd, const char *pathname)
 
 int sys_chdir(char *pathname)
 {
+    err_t perr = path_check(pathname);
+    if (perr < EOK)
+        return perr;
     if (!pathname)
         return -EINVAL;
 
@@ -405,6 +434,9 @@ rollback:
 
 int sys_mkdir(char *pathname, int mode)
 {
+    err_t perr = path_check(pathname);
+    if (perr < EOK)
+        return perr;
     char *next = NULL;
     inode_t *dir = NULL;
     int ret = -ERROR;
@@ -439,6 +471,9 @@ rollback:
 
 int sys_rmdir(char *pathname)
 {
+    err_t perr = path_check(pathname);
+    if (perr < EOK)
+        return perr;
     char *next = NULL;
     inode_t *dir = NULL;
     int ret = -ERROR;
@@ -501,6 +536,9 @@ rollback:
 
 int sys_unlink(char *filename)
 {
+    err_t perr = path_check(filename);
+    if (perr < EOK)
+        return perr;
     int ret = -ERROR;
     char *next = NULL;
 
@@ -529,6 +567,9 @@ rollback:
 
 int sys_mknod(char *filename, int mode, int dev)
 {
+    err_t perr = path_check(filename);
+    if (perr < EOK)
+        return perr;
     int ret = -ERROR;
     char *next = NULL;
     inode_t *dir = named(filename, &next);

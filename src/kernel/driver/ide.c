@@ -326,7 +326,8 @@ static void ide_pio_write_sector(ide_disk_t *disk, u16 *buf) {
 
 
 // disk control
-int ide_pio_ioctl(ide_disk_t *disk, int cmd, void *args, int flags) {
+int ide_pio_ioctl(void *dev, int cmd, void *args, int flags) {
+    ide_disk_t *disk = dev;
     switch (cmd) {
         case DEV_CMD_SECTOR_START:
             return 0;
@@ -339,7 +340,11 @@ int ide_pio_ioctl(ide_disk_t *disk, int cmd, void *args, int flags) {
 }
 
 
-int ide_pio_read(ide_disk_t *disk, void *buf, u8 count, idx_t lba) {
+int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    ide_disk_t *disk = dev;
+
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
     assert(count > 0);
     assert(!get_interrupt_state());     // interrupts must be disabled
 
@@ -383,7 +388,11 @@ rollback:
 }
 
 
-int ide_pio_write(ide_disk_t *disk, void *buf, u8 count, idx_t lba) {
+int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    ide_disk_t *disk = dev;
+
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
     assert(count > 0);
     assert(!get_interrupt_state());
 
@@ -426,7 +435,8 @@ rollback:
 
 
 // part control
-int ide_pio_part_ioctl(ide_part_t *part, int cmd, void *args, int flags) {
+int ide_pio_part_ioctl(void *dev, int cmd, void *args, int flags) {
+    ide_part_t *part = dev;
     switch (cmd) {
         case DEV_CMD_SECTOR_START:
             return part->start;
@@ -440,14 +450,16 @@ int ide_pio_part_ioctl(ide_part_t *part, int cmd, void *args, int flags) {
 
 
 // read partiton
-int ide_pio_part_read(ide_part_t *part, void *buf, u8 count, idx_t lba) {
-    return ide_pio_read(part->disk, buf, count, lba);
+int ide_pio_part_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    ide_part_t *part = dev;
+    return ide_pio_read(part->disk, buf, count, lba, flags);
 }
 
 
 // write partiton
-int ide_pio_part_wrtie(ide_part_t *part, void *buf, u8 count, idx_t lba) {
-    return ide_pio_write(part->disk, buf, count, lba);
+int ide_pio_part_wrtie(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    ide_part_t *part = dev;
+    return ide_pio_write(part->disk, buf, count, lba, flags);
 }
 
 
@@ -713,7 +725,7 @@ static void ide_part_init(ide_disk_t *disk, u16 *buf) {
         return;
 
     // read mbr
-    ide_pio_read(disk, buf, 1, 0);
+    ide_pio_read(disk, buf, 1, 0, 0);
 
     boot_sector_t *boot = (boot_sector_t *)buf;
 
@@ -740,7 +752,7 @@ static void ide_part_init(ide_disk_t *disk, u16 *buf) {
             LOGK("Unsupported extended partition!!!\n");
 
             boot_sector_t *eboot = (boot_sector_t *)(buf + SECTOR_SIZE);
-            ide_pio_read(disk, (void *)eboot, 1, entry->start);
+            ide_pio_read(disk, (void *)eboot, 1, entry->start, 0);
 
             for (size_t j = 0; j < IDE_PART_NR; j++) {
                 part_entry_t *eentry = &eboot->entry[j];
@@ -852,9 +864,7 @@ static void ide_install() {
                     DEV_BLOCK, DEV_IDE_DISK, 
                     disk, disk->name, 0,
                     &(device_ops_t){
-                        (int (*)(void *, int, void *, int))ide_pio_ioctl,
-                        (int (*)(void *, void *, size_t, idx_t, int))read,
-                        (int (*)(void *, void *, size_t, idx_t, int))write});
+                        ide_pio_ioctl, read, write});
             
             for (size_t i = 0; i < IDE_PART_NR; i++) {
                 ide_part_t *part = &disk->parts[i];
@@ -863,9 +873,7 @@ static void ide_install() {
                 device_install(DEV_BLOCK, DEV_IDE_PART, 
                     part, part->name, dev,
                     &(device_ops_t){
-                        (int (*)(void *, int, void *, int))ide_pio_part_ioctl,
-                        (int (*)(void *, void *, size_t, idx_t, int))ide_pio_part_read,
-                        (int (*)(void *, void *, size_t, idx_t, int))ide_pio_part_wrtie});
+                        ide_pio_part_ioctl, ide_pio_part_read, ide_pio_part_wrtie});
             }     
         }
         }

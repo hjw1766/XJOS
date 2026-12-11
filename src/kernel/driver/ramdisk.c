@@ -19,7 +19,8 @@ typedef struct ramdisk_t {
 
 static ramdisk_t ramdisks[RAMDISK_NR];
 
-int ramdisk_ioctl(ramdisk_t *disk, int cmd, void *args, int flags) {
+int ramdisk_ioctl(void *dev, int cmd, void *args, int flags) {
+    ramdisk_t *disk = dev;
     switch (cmd) {
         case DEV_CMD_SECTOR_START:
             return 0;
@@ -31,7 +32,10 @@ int ramdisk_ioctl(ramdisk_t *disk, int cmd, void *args, int flags) {
     }
 }
 
-int ramdisk_read(ramdisk_t *disk, void *buf, u8 count, idx_t lba) {
+int ramdisk_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    ramdisk_t *disk = dev;
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
     void *addr = disk->start + lba * SECTOR_SIZE;
     u32 len = count * SECTOR_SIZE;
     assert(((u32)addr + len) < ((u32)disk->start + disk->size));
@@ -39,7 +43,10 @@ int ramdisk_read(ramdisk_t *disk, void *buf, u8 count, idx_t lba) {
     return EOK;
 }
 
-int ramdisk_write(ramdisk_t *disk, void *buf, u8 count, idx_t lba) {
+int ramdisk_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    ramdisk_t *disk = dev;
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
     void *addr = disk->start + lba * SECTOR_SIZE;
     u32 len = count * SECTOR_SIZE;
     assert(((u32)addr + len) < ((u32)disk->start + disk->size));
@@ -61,6 +68,6 @@ void ramdisk_init() {
         ramdisk->size = size;
         sprintf(name, "md%c", i + 'a');
         device_install(DEV_BLOCK, DEV_RAMDISK, ramdisk, name, 0,
-            &(device_ops_t){(int (*)(void *, int, void *, int))ramdisk_ioctl, (int (*)(void *, void *, size_t, idx_t, int))ramdisk_read, (int (*)(void *, void *, size_t, idx_t, int))ramdisk_write});
+            &(device_ops_t){ramdisk_ioctl, ramdisk_read, ramdisk_write});
     }
 }

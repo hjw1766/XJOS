@@ -74,7 +74,7 @@ typedef struct ide_ctrl_t {
     ide_prd_t prd;                  // Physical Region Descriptor
 }ide_ctrl_t;
 
-int ide_pio_read(ide_disk_t *disk, void *buf, u8 count, idx_t lba);
-int ide_pio_write(ide_disk_t *disk, void *buf, u8 count, idx_t lba);
+int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags);
+int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags);
 
 #endif /* IDE_H_ */

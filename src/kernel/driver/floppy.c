@@ -373,7 +373,10 @@ static err_t fd_transfer(floppy_t *fd, bool mode, void *buf, u8 count, idx_t lba
     }
 }
 
-static err_t fd_read(floppy_t *fd, void *buf, u8 count, idx_t lba) {
+static err_t fd_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    floppy_t *fd = dev;
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
     assert(count + lba < (u32)fd->tracks * fd->heads * fd->sectors);
 
     mutex_lock(&fd->lock);
@@ -392,7 +395,10 @@ static err_t fd_read(floppy_t *fd, void *buf, u8 count, idx_t lba) {
     return ret;
 }
 
-static err_t fd_write(floppy_t *fd, void *buf, u8 count, idx_t lba) {
+static err_t fd_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    floppy_t *fd = dev;
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
     assert(count + lba < (u32)fd->tracks * fd->heads * fd->sectors);
 
     mutex_lock(&fd->lock);
@@ -412,7 +418,8 @@ static err_t fd_write(floppy_t *fd, void *buf, u8 count, idx_t lba) {
 }
 
 // 磁盘控制
-static int fd_ioctl(floppy_t *fd, int cmd, void *args, int flags) {
+static int fd_ioctl(void *dev, int cmd, void *args, int flags) {
+    floppy_t *fd = dev;
     switch (cmd) {
     case DEV_CMD_SECTOR_START:
         return 0;
@@ -483,7 +490,5 @@ void floppy_init() {
         // floppy uses its own narrower signatures; keep the call ABI it had
         // before the ops struct existed
         &(device_ops_t){
-            (int (*)(void *, int, void *, int))fd_ioctl,
-            (int (*)(void *, void *, size_t, idx_t, int))fd_read,
-            (int (*)(void *, void *, size_t, idx_t, int))fd_write});
+            fd_ioctl, fd_read, fd_write});
 }

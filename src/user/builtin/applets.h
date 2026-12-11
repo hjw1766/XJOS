@@ -25,5 +25,8 @@ int cmd_server(int argc, char **argv, char **envp);
 int cmd_ping(int argc, char **argv, char **envp);
 int cmd_client(int argc, char **argv, char **envp);
 int cmd_sync(int argc, char **argv, char **envp);
+int cmd_touch(int argc, char **argv, char **envp);
+int cmd_head(int argc, char **argv, char **envp);
+int cmd_wc(int argc, char **argv, char **envp);
 
 #endif /* XJOS_USER_BUILTIN_APPLETS_H */

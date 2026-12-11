@@ -46,6 +46,9 @@ static const applet_t applets[] = {
     {"ping", cmd_ping},
     {"client", cmd_client},
     {"sync", cmd_sync},
+    {"touch", cmd_touch},
+    {"head", cmd_head},
+    {"wc", cmd_wc},
     {NULL, NULL},
 };
 
@@ -55,7 +58,7 @@ static void usage(void) {
     printf("  <applet> [args...]   (via hardlink name)\n");
     printf("applets: ls cat echo env pwd clear date" 
         "mkdir rmdir rm mount umount mkfs sh dup alarm kill float player pkt"
-        "server ping client sync\n");
+        "server ping client sync touch head wc\n");
 }
 
 int main(int argc, char **argv, char **envp) {

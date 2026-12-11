@@ -23,7 +23,7 @@ int ide_pio_ioctl(void *dev, int cmd, void *args, int flags) {
     }
 }
 
-int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+static int pio_read_chunk(void *dev, void *buf, size_t count, idx_t lba, int flags) {
     ide_disk_t *disk = dev;
 
     if (count == 0 || count > 0xFF)
@@ -83,7 +83,22 @@ rollback:
     return ret;
 }
 
-int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+// A single ATA command moves at most 256 sectors because the count register is
+// 8 bit wide: split larger requests here so callers do not have to care.
+int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    while (count) {
+        u8 chunk = count > 0xFF ? 0xFF : (u8)count;
+        int ret = pio_read_chunk(dev, buf, chunk, lba, flags);
+        if (ret < EOK)
+            return ret;
+        buf = (char *)buf + ((size_t)chunk * SECTOR_SIZE);
+        lba += chunk;
+        count -= chunk;
+    }
+    return EOK;
+}
+
+static int pio_write_chunk(void *dev, void *buf, size_t count, idx_t lba, int flags) {
     ide_disk_t *disk = dev;
 
     if (count == 0 || count > 0xFF)
@@ -140,6 +155,19 @@ rollback:
     mutex_unlock(&ctrl->lock);
 
     return ret;
+}
+
+int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    while (count) {
+        u8 chunk = count > 0xFF ? 0xFF : (u8)count;
+        int ret = pio_write_chunk(dev, buf, chunk, lba, flags);
+        if (ret < EOK)
+            return ret;
+        buf = (char *)buf + ((size_t)chunk * SECTOR_SIZE);
+        lba += chunk;
+        count -= chunk;
+    }
+    return EOK;
 }
 
 int ide_pio_part_ioctl(void *dev, int cmd, void *args, int flags) {

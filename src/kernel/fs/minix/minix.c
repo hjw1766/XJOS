@@ -279,6 +279,11 @@ static inode_t *iget(dev_t dev, idx_t nr) {
 
     idx_t block = inode_block(desc, inode->nr);
     buffer_t *buf = bread(inode->dev, block);
+    if (!buf) {
+        inode->count--;
+        list_remove(&inode->node);
+        return NULL;
+    }
 
     inode->buf = buf;
 
@@ -526,6 +531,9 @@ static void inode_bfree(inode_t *inode, u16 *array, int index, int level) {
     }
 
     buffer_t *buf = bread(inode->dev, array[index]);
+    if (!buf)
+        return;
+
     for (size_t i = 0; i < BLOCK_INDEXES; i++) {
         inode_bfree(inode, (u16 *)buf->data, i, level - 1);
     }
@@ -872,10 +880,12 @@ int minix_mkdir(inode_t *dir, char *name, int mode) {
 
     // 写入 inode 目录中的默认目录项
     idx = minix_bmap(inode, 0, true);
-    assert(idx);
+    if (idx == EOF)
+        return -EIO;
 
     zbuf = bread(inode->dev, idx);
-    assert(zbuf);
+    if (!zbuf)
+        return -EIO;
 
     bdirty(zbuf, true);
 
@@ -920,10 +930,12 @@ static bool is_empty(inode_t *inode) {
         if (!buf || (u32)entry >= (u32)buf->data + BLOCK_SIZE) {
             brelse(buf);
             block = minix_bmap(inode, i / BLOCK_DENTRIES, false);
-            assert(block);
+            if (block == EOF)
+                return false;
 
             buf = bread(inode->dev, block);
-            assert(buf);
+            if (!buf)
+                return false;
             entry = (minix_dentry_t *)buf->data;
         }
         if (entry->nr) {
@@ -1246,6 +1258,9 @@ int minix_mkfs(dev_t dev, int icount) {
     super->count++;
 
     buf = bread(dev, 1);
+    if (!buf)
+        return -EIO;
+
     super->buf = buf;
     bdirty(buf, true);
 

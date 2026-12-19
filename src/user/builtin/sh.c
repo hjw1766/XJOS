@@ -75,29 +75,28 @@ void clear() {
 
 }
 
-static pid_t spawn_process(char *filename, char *argv[], fd_t infd, fd_t outfd, fd_t errfd, pid_t *pgid);
+static pid_t spawn_process(char *filename, char *argv[], fd_t infd, fd_t outfd,
+                           fd_t errfd, fd_t unused_read, pid_t *pgid);
 
 // -------- builtin functions --------
-static pid_t lookup_and_spawn(char **cmd_argv, fd_t infd, fd_t outfd, fd_t errfd, pid_t *pgid) {
+static pid_t lookup_and_spawn(char **cmd_argv, fd_t infd, fd_t outfd,
+                              fd_t errfd, fd_t unused_read, pid_t *pgid) {
     char *cmd_name = cmd_argv[0];
 
     stat_t statbuf;
 
     if (strchr(cmd_name, '/')) {
         if (stat(cmd_name, &statbuf) >= 0) {
-            return spawn_process(cmd_name, cmd_argv, infd, outfd, errfd, pgid);
+            return spawn_process(cmd_name, cmd_argv, infd, outfd, errfd, unused_read, pgid);
         }
     } else {
         sprintf(buf, "/bin/%s", cmd_name);
         if (stat(buf, &statbuf) >= 0) {
-            return spawn_process(buf, cmd_argv, infd, outfd, errfd, pgid);
+            return spawn_process(buf, cmd_argv, infd, outfd, errfd, unused_read, pgid);
         }
     }
 
     printf("sh: command not found: %s\n", cmd_name);
-
-    if (infd != EOF && infd != STDIN_FILENO) close(infd);
-    if (outfd != EOF && outfd != STDOUT_FILENO) close(outfd);
 
     return -1;
 }
@@ -235,9 +234,11 @@ static void close_redirect_fds(fd_t dupfd[3]) {
     }
 }
 
-static pid_t spawn_process(char *filename, char *argv[], fd_t infd, fd_t outfd, fd_t errfd, pid_t *pgid) {
-    int status;
+static pid_t spawn_process(char *filename, char *argv[], fd_t infd, fd_t outfd,
+                              fd_t errfd, fd_t unused_read, pid_t *pgid) {
     pid_t pid = fork();
+    if (pid < 0)
+        return pid;
 
     if (pid > 0) {
         if (*pgid == 0)
@@ -246,12 +247,13 @@ static pid_t spawn_process(char *filename, char *argv[], fd_t infd, fd_t outfd, 
         setpgid(pid, *pgid); // 立即设置进程组
 
         ioctl(STDIN_FILENO, TIOCSPGRP, *pgid); // 设置控制终端的前台进程组为这个组
-        if (infd != EOF && infd != STDIN_FILENO) close(infd);
-        if (outfd != EOF && outfd != STDOUT_FILENO) close(outfd);
-        if (errfd != EOF && errfd != STDERR_FILENO) close(errfd);
-
         return pid;
     }
+
+    // A producer that keeps its own read end can block forever when the
+    // downstream process exits early (for example, "cat big | head -n 1").
+    if (unused_read >= 0)
+        close(unused_read);
 
     if (*pgid == 0)
         *pgid = getpid(); // 子进程也是组长
@@ -401,11 +403,11 @@ static void execute(int argc, char *argv[]) {
             fd_t pipefd[2];
             if (pipe(pipefd) < 0) {
                 printf("sh: pipe failed\n");
-                return;
+                goto wait_children;
             }
 
             // in -> input_fd, out -> pipefd[1]
-            pid_t pid = lookup_and_spawn(current_cmd, input_fd, pipefd[1], error_fd, &pgid);
+            pid_t pid = lookup_and_spawn(current_cmd, input_fd, pipefd[1], error_fd, pipefd[0], &pgid);
             if (pid > 0) pids[pid_count++] = pid;
 
             // the shell must not keep either end of the pipe: an open write
@@ -425,11 +427,18 @@ static void execute(int argc, char *argv[]) {
     fd_t final_out = (dupfd[1] == EOF) ? STDOUT_FILENO : dupfd[1];
 
     if (current_cmd[0] != NULL) {
-        pid_t pid = lookup_and_spawn(current_cmd, input_fd, final_out, error_fd, &pgid);
+        pid_t pid = lookup_and_spawn(current_cmd, input_fd, final_out, error_fd, EOF, &pgid);
         if (pid > 0) pids[pid_count++] = pid;
-        if (input_fd != STDIN_FILENO)
-            close(input_fd);
     }
+
+wait_children:
+    // execute() owns the parent's copies, including failed lookups/forks.
+    if (input_fd != STDIN_FILENO)
+        close(input_fd);
+    if (dupfd[1] != EOF)
+        close(dupfd[1]);
+    if (dupfd[2] != EOF)
+        close(dupfd[2]);
 
     // 6. wait for all child processes
     for (int i = 0; i < pid_count; i++) {

@@ -161,7 +161,13 @@ def run_fscheck(build_dir, timeout, diag_root, verbose):
                     "cat /hello.txt | wc", "shell_pipe_wc_eof"
                 )
                 assert_equal("shell_pipe_wc_eof", pipe_wc.strip(), "1 2 14")
-                mark("shell_pipe_and_eof")
+                # The upstream cat must not keep its own read end open. Its
+                # input exceeds pipe capacity and head exits without reading.
+                early = sess.run_command_capture(
+                    "cat /bin/regtest.out | head -n 0 | wc", "shell_pipe_early_close"
+                )
+                assert_equal("shell_pipe_early_close", early.strip(), "0 0 0")
+                mark("shell_pipe_and_eof", "including early reader exit")
 
                 # 7. Syscall-level FS & pipe regression suite (/bin/regtest fs)
                 fs_cases = sess.run_regtest_suite(

@@ -6,6 +6,7 @@
 #include <xjos/wait_test.h>
 #include <xjos/fifo.h>
 #include <drivers/device.h>
+#include <xjos/tty.h>
 #include <xjos/errno.h>
 
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
@@ -243,7 +244,7 @@ static bool extcode_state;  // extended code
 #define shift_state (keymap[KEY_SHIFT_L][2] || keymap[KEY_SHIFT_R][2])
 
 
-static void keyboard_wait() {
+static void keyboard_wait(void) {
     u8 state;
     do {
         state = inb(KEYBOARD_CTRL_PORT);
@@ -251,7 +252,7 @@ static void keyboard_wait() {
 }
 
 
-static void keyboard_ack() {
+static void keyboard_ack(void) {
     u8 state;
     do {
         state = inb(KEYBOARD_DATA_PORT);
@@ -259,7 +260,7 @@ static void keyboard_ack() {
 }
 
 
-static void set_leds() {
+static void set_leds(void) {
     u8 leds = (capslock_state << 2) | (numlock_state << 1) | (scrlook_state << 0);
     keyboard_wait();
 
@@ -271,9 +272,7 @@ static void set_leds() {
     keyboard_ack();
 }
 
-extern int tty_rx_notify(char *ch, bool ctrl, bool shift, bool alt);
-
-void keyboard_handler(int vector) {
+static void keyboard_handler(int vector) {
     assert(vector == 0x21);
     send_eoi(vector);
 
@@ -373,16 +372,18 @@ static int keyboard_read(char *buf, u32 count) {
     return (int)nr;
 }
 
-int keyboard_wrapper(void *dev, void *buf, size_t count, idx_t idx, int flags) {
+static int keyboard_dev_read(void *dev, void *buf, size_t count, idx_t idx, int flags) {
     (void)dev;
     (void)idx;
     (void)flags;
-
-    return keyboard_read(buf, count);
+    return keyboard_read((char *)buf, (u32)count);
 }
 
+static const device_ops_t keyboard_ops = {
+    .read = keyboard_dev_read,
+};
 
-void keyboard_init() {
+void keyboard_init(void) {
     numlock_state = false;
     scrlook_state = false;
     capslock_state = false;
@@ -390,15 +391,16 @@ void keyboard_init() {
 
     fifo_init(&fifo, buffer, BUFFER_SIZE);
     wait_queue_init(&readers);
-    
+
     set_leds();
 
     set_interrupt_handler(IRQ_KEYBOARD, keyboard_handler);
     set_interrupt_mask(IRQ_KEYBOARD, true);
 
-    device_install(DEV_CHAR, DEV_KEYBOARD, 
+    device_install(
+        DEV_CHAR, DEV_KEYBOARD,
         NULL, "keyboard", 0,
-        &(device_ops_t){NULL, (int (*)(void *, void *, size_t, idx_t, int))keyboard_wrapper, NULL});
+        &keyboard_ops);
 }
 #ifdef XJOS_KERNEL_SELFTEST
 int keyboard_test_readers(void) {

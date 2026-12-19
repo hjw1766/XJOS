@@ -158,7 +158,7 @@ static void sb_abort_playback(sb_t *sb) {
     completion_disarm(&sb->comp);
 }
 
-int sb16_ioctl(sb_t *sb, int cmd, void *args, int flags) {
+static int sb16_ioctl(sb_t *sb, int cmd, void *args, int flags) {
     (void)flags;
     err_t ret = EOK;
 
@@ -203,7 +203,7 @@ int sb16_ioctl(sb_t *sb, int cmd, void *args, int flags) {
     return ret;
 }
 
-int sb16_write(sb_t *sb, char *data, size_t size) {
+static int sb16_write(sb_t *sb, const char *data, size_t size) {
     if (size == 0)
         return 0;
     if (size > DMA_BUF_SIZE)
@@ -280,7 +280,22 @@ int sb16_write(sb_t *sb, char *data, size_t size) {
     return (int)size;
 }
 
-void sb16_init() {
+static int sb16_dev_ioctl(void *dev, int cmd, void *args, int flags) {
+    return sb16_ioctl((sb_t *)dev, cmd, args, flags);
+}
+
+static int sb16_dev_write(void *dev, void *buf, size_t count, idx_t idx, int flags) {
+    (void)idx;
+    (void)flags;
+    return sb16_write((sb_t *)dev, (const char *)buf, count);
+}
+
+static const device_ops_t sb16_ops = {
+    .ioctl = sb16_dev_ioctl,
+    .write = sb16_dev_write,
+};
+
+void sb16_init(void) {
     LOGK("Sound Blaster 16 init...\n");
 
     sb_t *sb = &sb16;
@@ -294,6 +309,5 @@ void sb16_init() {
     set_interrupt_handler(IRQ_SB16, sb_handler);
     set_interrupt_mask(IRQ_SB16, true);
 
-    device_install(DEV_CHAR, DEV_SB16, sb, "sb16", 0,
-        &(device_ops_t){(int (*)(void *, int, void *, int))sb16_ioctl, NULL, (int (*)(void *, void *, size_t, idx_t, int))sb16_write});
+    device_install(DEV_CHAR, DEV_SB16, sb, "sb16", 0, &sb16_ops);
 }

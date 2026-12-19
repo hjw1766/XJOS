@@ -180,7 +180,7 @@ static void scroll_down(console_t *con) {
 }
 
 
-extern void start_beep();
+extern void start_beep(void);
  
 // 正常状态
 static _inline void state_normal(console_t *con, char ch) {
@@ -544,13 +544,12 @@ static _inline void state_csi(console_t *con, char ch) {
     }
 }
 
-int console_write(console_t *con, char *buf, u32 count) {
+static int console_write(console_t *con, const char *buf, u32 count) {
     irqsave_t intr = irqsave(); // 禁止中断
 
-    // console_t *con = &console;
     char ch;
-    int nr = 0;
-    while (nr++ < count) {
+    u32 nr = 0;
+    while (nr < count) {
         ch = *buf++;
         switch (con->state) {
             case STATE_NOR:
@@ -575,30 +574,25 @@ int console_write(console_t *con, char *buf, u32 count) {
             default:
                 break;
         }
+        nr++;
     }
     set_cursor(con);
     // 恢复中断
     irqrestore(intr);
-    return nr;
+    return (int)nr;
 }
 
-
-int console_write_wrapper(void *dev, void *buf, size_t count, idx_t idx, int flags) {
+static int console_dev_write(void *dev, void *buf, size_t count, idx_t idx, int flags) {
     (void)idx;
     (void)flags;
-
-    // 1. 还原上下文：将 void * 转换回 console_t *
-    console_t *con = (console_t *)dev;
-    
-    // 2. 转换缓冲区指针
-    char *buffer = (char *)buf;
-
-    // 3. 完美匹配 console_write 的参数签名
-    return (int)console_write(con, buffer, count);
+    return console_write((console_t *)dev, (const char *)buf, (u32)count);
 }
 
+static const device_ops_t console_ops = {
+    .write = console_dev_write,
+};
 
-void console_init() {
+void console_init(void) {
     console_t *con = &console;
     con->mem_base = MEM_BASE;
     con->mem_size = (MEM_SIZE / ROW_SIZE) * ROW_SIZE;
@@ -615,5 +609,5 @@ void console_init() {
     device_install(
         DEV_CHAR, DEV_CONSOLE,
         con, "console", 0,
-        &(device_ops_t){NULL, NULL, (int (*)(void *, void *, size_t, idx_t, int))console_write_wrapper});
+        &console_ops);
 }

@@ -11,14 +11,12 @@
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
 
 extern task_t *tasks_table[TASK_NR];
-extern int sys_kill();
+extern int sys_kill(pid_t pid, int sig);
 
 static tty_t typewriter;
 
-
-
 // 向前台进程组发送 SIGINT 信号
-int tty_intr() {
+static int tty_intr(void) {
     tty_t *tty = &typewriter;
     if (!tty->pgid)
         return 0;
@@ -63,19 +61,20 @@ int tty_rx_notify(char *ch, bool ctrl, bool shift, bool alt) {
     }
 }
 
-int tty_read(tty_t *tty, char *buf, u32 count) {
+static int tty_read(tty_t *tty, char *buf, u32 count) {
     return device_read(tty->rdev, buf, count, 0, 0);
 }
 
-int tty_write(tty_t *tty, char *buf, u32 count) {
+static int tty_write(tty_t *tty, char *buf, u32 count) {
     return device_write(tty->wdev, buf, count, 0, 0);
 }
 
-int tty_ioctl(tty_t *tty, int cmd, void *args, int flags) {
+static int tty_ioctl(tty_t *tty, int cmd, void *args, int flags) {
+    (void)flags;
     switch (cmd) {
         case TIOCSPGRP:
             tty->pgid = (pid_t)args;
-            return 0;
+            return EOK;
         default:
             break;
     }
@@ -83,15 +82,37 @@ int tty_ioctl(tty_t *tty, int cmd, void *args, int flags) {
     return -EINVAL;
 }
 
-int sys_stty() {
+static int tty_dev_ioctl(void *dev, int cmd, void *args, int flags) {
+    return tty_ioctl((tty_t *)dev, cmd, args, flags);
+}
+
+static int tty_dev_read(void *dev, void *buf, size_t count, idx_t idx, int flags) {
+    (void)idx;
+    (void)flags;
+    return tty_read((tty_t *)dev, (char *)buf, (u32)count);
+}
+
+static int tty_dev_write(void *dev, void *buf, size_t count, idx_t idx, int flags) {
+    (void)idx;
+    (void)flags;
+    return tty_write((tty_t *)dev, (char *)buf, (u32)count);
+}
+
+static const device_ops_t tty_ops = {
+    .ioctl = tty_dev_ioctl,
+    .read = tty_dev_read,
+    .write = tty_dev_write,
+};
+
+int sys_stty(void) {
     return -ENOSYS;
 }
 
-int sys_gtty() {
+int sys_gtty(void) {
     return -ENOSYS;
 }
 
-void tty_init() {
+void tty_init(void) {
     device_t *device = NULL;
 
     tty_t *tty = &typewriter;
@@ -102,6 +123,5 @@ void tty_init() {
     device = device_find(DEV_CONSOLE, 0);
     tty->wdev = device->dev;
 
-    device_install(DEV_CHAR, DEV_TTY, tty, "tty",
-        0, &(device_ops_t){(int (*)(void *, int, void *, int))tty_ioctl, (int (*)(void *, void *, size_t, idx_t, int))tty_read, (int (*)(void *, void *, size_t, idx_t, int))tty_write});
+    device_install(DEV_CHAR, DEV_TTY, tty, "tty", 0, &tty_ops);
 }

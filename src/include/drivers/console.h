@@ -96,7 +96,7 @@ typedef struct console_t {
 } console_t;
 
 
-void console_init();
+void console_init(void);
 void console_clear(console_t *con);
 
 

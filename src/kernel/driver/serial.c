@@ -178,7 +178,7 @@ static void serial_handler(int vector) {
     }
 }
 
-int serial_read(serial_t *serial, char *buf, u32 count) {
+static int serial_read(serial_t *serial, char *buf, u32 count) {
     if (!serial || !serial->present)
         return -ENODEV;
     if (count == 0)
@@ -204,7 +204,7 @@ int serial_read(serial_t *serial, char *buf, u32 count) {
     return nr ? (int)nr : rc;
 }
 
-int serial_write(serial_t *serial, char *buf, u32 count) {
+static int serial_write(serial_t *serial, char *buf, u32 count) {
     if (!serial || !serial->present)
         return -ENODEV;
     if (!count)
@@ -248,7 +248,12 @@ static int serial_dev_write(void *dev, void *buf, size_t count, idx_t idx, int f
     return serial_write((serial_t *)dev, (char *)buf, (u32)count);
 }
 
-void serial_init() {
+static const device_ops_t serial_ops = {
+    .read = serial_dev_read,
+    .write = serial_dev_write,
+};
+
+void serial_init(void) {
     for (size_t i = 0; i < SERIAL_NR; i++) {
         serial_t *serial = &serials[i];
         serial->iobase = serial_ports[i].iobase;
@@ -308,9 +313,9 @@ void serial_init() {
             DEV_CHAR,
             DEV_SERIAL,
             serial,
-            (char *)serial_ports[i].name,
+            serial_ports[i].name,
             0,
-            &(device_ops_t){NULL, serial_dev_read, serial_dev_write}
+            &serial_ops
         );
 
         LOGK("Serial %s (0x%x, irq %d) init...\n",

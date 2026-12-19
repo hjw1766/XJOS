@@ -10,6 +10,6 @@ typedef enum sb16_cmd_t {
     SB16_CMD_VOLUME,   // 设置音量
 } sb16_cmd_t;
 
-
+void sb16_init(void);
 
 #endif //XJOS_SB16_H

@@ -53,8 +53,11 @@ fd_t sys_open(char *filename, int flags, int mode)
 makeup:
     file_t *file;
     fd_t fd = fd_get(&file);
-    if (fd < EOK)
-        return fd;
+    if (fd < EOK) {
+        iput(inode);
+        ret = fd;
+        goto rollback;
+    }
 
     file->inode = inode;
     file->flags = flags;
@@ -217,8 +220,20 @@ fd_t sys_dup(fd_t oldfd)
 
 fd_t sys_dup2(fd_t oldfd, fd_t newfd)
 {
-    sys_close(newfd);
-    return dupfd(oldfd, newfd);
+    file_t *file;
+    if (newfd < 0 || newfd >= TASK_FILE_NR || fd_check(oldfd, &file) < EOK)
+        return -EBADF;
+    if (oldfd == newfd)
+        return newfd;
+
+    // Pin the source before dropping the destination's last reference.
+    task_t *task = running_task();
+    file_t *old = task->files[newfd];
+    file->count++;
+    task->files[newfd] = file;
+    if (old)
+        put_file(old);
+    return newfd;
 }
 
 int sys_stat(char *filename, stat_t *statbuf)

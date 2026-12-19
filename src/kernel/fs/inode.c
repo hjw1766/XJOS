@@ -22,15 +22,22 @@ extern time_t sys_time();
 static inode_t inode_table[INODE_NR];
 
 // apply inode
-inode_t *get_free_inode() {
+inode_t *try_get_free_inode(void) {
     // inode_table[0] is reserved as the bootstrap root placeholder.
     for (size_t i = 1; i < INODE_NR; i++) {
         inode_t *inode = &inode_table[i];
-        if (inode->type == FS_TYPE_NONE)
+        if (inode->type == FS_TYPE_NONE && !inode->count)
             return inode;
     }
 
-    panic("no free inode");
+    return NULL;
+}
+
+inode_t *get_free_inode(void) {
+    inode_t *inode = try_get_free_inode();
+    if (!inode)
+        panic("no free inode");
+    return inode;
 }
 
 

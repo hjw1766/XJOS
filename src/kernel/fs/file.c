@@ -36,7 +36,6 @@ file_t *get_file() {
         }
     }
 
-    panic("Exceed max open files\n");
     return NULL;
 }
 
@@ -95,6 +94,8 @@ fd_t fd_get(file_t **file) {
     };
 
     file_t *f = get_file();
+    if (!f)
+        return -ENFILE;
     assert(task->files[fd] == NULL);
     task->files[fd] = f;
     *file = f;

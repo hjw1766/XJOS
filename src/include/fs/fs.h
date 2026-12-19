@@ -162,7 +162,8 @@ inode_t *namei(char *pathname);              // get pathname inode
 fs_op_t *fs_get_op(int type);
 void fs_register_op(int type, fs_op_t *op);
 
-inode_t *get_free_inode();
+inode_t *try_get_free_inode(void);
+inode_t *get_free_inode(void);
 void put_free_inode(inode_t *inode);
 
 file_t *get_file();

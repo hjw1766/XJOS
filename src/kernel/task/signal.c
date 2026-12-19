@@ -108,6 +108,8 @@ void task_signal() {
     
     if (!task->uid)     // 内核进程不应该处理信号
         return;
+    if (task->flags & TASK_EXITING)
+        return;
     int sig = 1;
 
     for (; sig <= MAXSIG; sig++) {

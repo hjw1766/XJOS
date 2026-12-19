@@ -41,6 +41,7 @@ typedef enum {
 typedef enum task_flag_t {
     TASK_FPU_USED = 1,      // 任务使用过 FPU，需要在切换时保存/恢复 FPU 状态
     TASK_FPU_ENABLED = 2,   // 任务当前 FPU 状态已启用 (如果设置了 TASK_FPU_USED)，否则在切换时会禁用 FPU
+    TASK_EXITING = 4,       // 任务已进入退出清理流程 (独立于调度状态，防止阻塞唤醒或信号重入干扰)
 } task_flag_t;
 
 /* +---------------------+ <--- Page End (High Address, e.g., 0x2000)
@@ -80,7 +81,8 @@ typedef struct task_t {
     u32 uid;                 // 用户 ID
     u32 gid;                 // 组 ID
     char name[TASK_NAME_LEN];// 任务名称
-    int32 status;            // 退出状态码 (exit code)
+    int32 exit_status;       // 进程最终退出状态码 (仅由 task_exit 发布, task_waitpid 读取)
+    err_t wait_result;       // 阻塞唤醒返回值 (仅由 task_unblock 写入, task_block 返回)
     pid_t waitpid;           // 正在等待的子进程 PID
     char *pwd;              // 当前工作目录路径字符串
     u32 text;               // 代码段起始地址
@@ -126,6 +128,11 @@ typedef struct task_t {
     u32 magic;               
 
 } task_t;
+
+_Static_assert(__builtin_offsetof(task_t, stack) == 0,
+               "task_t.stack must remain at offset 0 for task_switch");
+_Static_assert(sizeof(task_t) < 2048,
+               "task_t must leave sufficient kernel stack space inside 4KB page");
 
 // --------------------------------------------------------
 // 栈帧定义

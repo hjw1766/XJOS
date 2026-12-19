@@ -98,7 +98,9 @@ void task_sleep(u32 ms) {
 
 err_t task_block(task_t *task, list_t *blist, task_state_t state, int timeout_ms) {
     assert(!get_interrupt_state());
+    assert(task->state != TASK_DIED);
     if (!blist) blist = &block_list;
+    task->wait_result = EOK;
     list_push(blist, &task->node);
     task->state = state;
 
@@ -109,14 +111,15 @@ err_t task_block(task_t *task, list_t *blist, task_state_t state, int timeout_ms
         task->block_timer = timer_add(timeout_ms, NULL, NULL, task);
         task->timer = task->block_timer;
     }
-    
+
     if (task == running_task()) schedule();
 
-    return task->status;
+    return task->wait_result;
 }
 
 void task_unblock(task_t *task, int reason) {
     assert(!get_interrupt_state());
+    assert(task->state != TASK_DIED);
     if (task->node.next) list_remove(&task->node);
 
     if (task->timer) {
@@ -129,7 +132,7 @@ void task_unblock(task_t *task, int reason) {
             timer_put(timer);
     }
 
-    task->status = reason;
+    task->wait_result = reason;
     task->state = TASK_READY;
 
     // the sleeper-fairness bonus is applied once, inside sched_wakeup_task()
@@ -217,6 +220,12 @@ pid_t task_fork() {
     child->pid = pid;
     child->ppid = parent->pid;
     child->state = TASK_READY;
+    child->exit_status = 0;
+    child->wait_result = EOK;
+    child->flags &= ~TASK_EXITING;
+    child->block_timer = NULL;
+    child->timer = NULL;
+    child->alarm = NULL;
     child->magic = XJOS_MAGIC;
 
     // add, fix ref count
@@ -327,7 +336,10 @@ static task_t *task_create(target_t target, const char *name, int nice, u32 uid)
     task->pgid = 0;
     task->sid = 0;  
     task->state = TASK_READY;
-    task->magic = XJOS_MAGIC; 
+    task->exit_status = 0;
+    task->wait_result = EOK;
+    task->flags = 0;
+    task->magic = XJOS_MAGIC;
 
     task->block_timer = NULL;
     task->timer = NULL;
@@ -411,7 +423,8 @@ extern void sys_close();
 
 void task_exit(int status) {
     task_t *task = running_task();
-    task->status = status;
+    assert(!(task->flags & TASK_EXITING));
+    task->flags |= TASK_EXITING;
 
     task_kill_session(task);
     task_notify_parent(task);
@@ -434,7 +447,7 @@ void task_exit(int status) {
     if (task->fpu) {
         kfree(task->fpu);
         task->fpu = NULL;
-        task->flags = 0;
+        task->flags &= ~(TASK_FPU_USED | TASK_FPU_ENABLED);
     }
 
     kfree(task->pwd);
@@ -468,6 +481,7 @@ void task_exit(int status) {
         list_pushback(&parent->children, &child->sibling);
     }
 
+    task->exit_status = status;
     task->state = TASK_DIED;
 
     // 4. 通知父进程
@@ -483,50 +497,53 @@ void task_exit(int status) {
 }
 
 pid_t task_waitpid(pid_t pid, int32 *status) {
+    irqsave_t intr = irqsave();
     task_t *task = running_task();
-    task_t *child = NULL; 
+    task_t *child = NULL;
 
     while (true) {
         bool has_child = false;
-        
+
         list_node_t *node;
         // 遍历所有子进程
         list_for_each(node, &task->children) {
             task_t *ptr = list_entry(node, task_t, sibling);
-            
+
             // 如果指定了 PID 且不匹配，跳过
             if (pid != -1 && ptr->pid != pid) continue;
-            
+
             has_child = true;
-            
+
             // 发现僵尸进程 (ZOMBIE/DIED)
             if (ptr->state == TASK_DIED) {
                 child = ptr;
-                goto found; 
+                goto found;
             }
         }
-        
+
         // 如果有子进程但都在运行，则阻塞当前进程等待
         if (has_child) {
             task->waitpid = pid;
             task_block(task, NULL, TASK_WAITING, TIMELESS);
             continue; // 被唤醒后重新扫描
         }
-        
+
         // 没有符合条件的子进程 (ECHILD)
         break;
     }
+    irqrestore(intr);
     return -1;
 
 found:
-    if (status) *status = child->status;
+    if (status) *status = child->exit_status;
     pid_t ret = child->pid;
-    
-    // 彻底销毁子进程 PCB
+
+    // 彻底销毁子进程 PCB 与内核栈
     tasks_table[child->pid] = NULL;
     list_remove(&child->sibling);
     free_kpage((u32)child, 1);
-    
+
+    irqrestore(intr);
     return ret;
 }
 

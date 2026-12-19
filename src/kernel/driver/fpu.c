@@ -109,6 +109,13 @@ void fpu_disable(task_t *task) {
     fpu_set_ts();
 }
 
+void fpu_detach(task_t *task) {
+    if (last_fpu_task == task) {
+        last_fpu_task = NULL;
+        fpu_set_ts();
+    }
+}
+
 static void fpu_handler(int vector) {
     LOGK("fpu handler...\n");
     assert(vector == INTR_NM);

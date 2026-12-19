@@ -40,6 +40,7 @@ typedef struct fpu_t {
 bool fpu_check(void);
 void fpu_disable(task_t *task);
 void fpu_enable(task_t *task);
+void fpu_detach(task_t *task);
 void fpu_init(void);
 
 

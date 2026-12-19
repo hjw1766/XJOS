@@ -65,8 +65,8 @@ static bool fork_inject_fail(int step) {
 
 // 公共资源清理辅助：释放 FPU 状态与用户虚拟位图
 void task_release_fpu(task_t *task) {
+    fpu_detach(task);
     if (task->fpu) {
-        fpu_disable(task);
         kfree(task->fpu);
         task->fpu = NULL;
     }

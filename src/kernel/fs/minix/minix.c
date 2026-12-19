@@ -177,11 +177,9 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
     // 数组
     u16 *array = minode->zone;
 
-    // 缓冲区
-    buffer_t *buf = inode->buf;
-
-    // 用于下面的 brelse，传入参数 inode 的 buf 不应该释放
-    buf->count += 1;
+    // 缓冲区：通过 getblk 安全递增引用计数，避免无锁修改 count
+    buffer_t *buf = getblk(inode->buf->dev, inode->buf->block);
+    assert(buf == inode->buf);
 
     // 当前处理级别
     int level = 0;
@@ -204,8 +202,10 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
     }
 
     block -= INDIRECT1_BLOCK;
-    if (block >= INDIRECT2_BLOCK)
+    if (block >= INDIRECT2_BLOCK) {
+        brelse(buf);
         return EOF;
+    }
     assert(block < INDIRECT2_BLOCK);
     index = DIRECT_BLOCK + 1;
     level = 2;
@@ -213,6 +213,7 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
 
 reckon:
     for (; level >= 0; level--) {
+        bool created = false;
         // 如果不存在 且 create 则申请一块文件块
         if (!array[index] && create) {
             idx_t zone = minix_balloc(inode->super);
@@ -223,19 +224,26 @@ reckon:
             }
             array[index] = zone;
             bdirty(buf, true);
+            created = true;
         }
 
+        // 先读取目标块号再释放 buf，避免 brelse 后读取已释放缓冲区
+        idx_t next_zone = array[index];
         brelse(buf);
 
         // 如果 level == 0 或者 索引不存在，直接返回
-        if (level == 0 || !array[index]) {
-            return array[index];
+        if (level == 0 || !next_zone) {
+            return next_zone;
         }
 
-        // level 不为 0，处理下一级索引
-        buf = bread(inode->dev, array[index]);
+        // level 不为 0，处理下一级索引；新分配的间接块必须清零
+        buf = bread(inode->dev, next_zone);
         if (!buf)
             return EOF;
+        if (created) {
+            memset(buf->data, 0, BLOCK_SIZE);
+            bdirty(buf, true);
+        }
         index = block / divider;
         block = block % divider;
         divider /= BLOCK_INDEXES;

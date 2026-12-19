@@ -153,10 +153,12 @@ bool _inline task_leader(task_t *task) {
 
 void task_activate(task_t *task) {
     assert(task->magic == XJOS_MAGIC);
-    
+    assert(task->state != TASK_DIED);
+    assert(task->pde == KERNEL_PAGE_DIR || memory_page_refcount(task->pde) > 0);
+
     // 切换页目录 (如果是用户进程)
     if (task->pde != get_cr3()) set_cr3(task->pde);
-    
+
     // 如果是用户进程，需要更新 TSS 的 ESP0，以便下次中断能正确切回内核栈
     if (task->uid != KERNEL_USER) tss.esp0 = (u32)task + PAGE_SIZE;
 }
@@ -426,35 +428,14 @@ void task_exit(int status) {
     assert(!(task->flags & TASK_EXITING));
     task->flags |= TASK_EXITING;
 
+    // 1. Disassociate session/tty and cancel pending timers.
     task_kill_session(task);
-    task_notify_parent(task);
     task_free_tty(task);
-
     timer_remove(task);
 
-    // 1. 释放页表资源
-    free_pde();
-
-    // 2. 释放虚拟内存位图 (重要修复: 绝不能释放内核的位图)
-    if (task->vmap != &kernel_map) {
-        if (task->vmap->bits) {
-            free_kpage((u32)task->vmap->bits, 1);
-        }
-        kfree(task->vmap);
-    }
-
-    // 释放 FPU 状态
-    if (task->fpu) {
-        kfree(task->fpu);
-        task->fpu = NULL;
-        task->flags &= ~(TASK_FPU_USED | TASK_FPU_ENABLED);
-    }
-
-    kfree(task->pwd);
-    iput(task->ipwd);
-    iput(task->iroot);
-    iput(task->iexec);    
-
+    // 2. Release potentially-blocking resources (open files, VFS inodes,
+    //    kernel heap objects, user vmap) *before* destroying the address space
+    //    so any block/wakeup inside bwrite()/mutex_lock() runs with a valid PDE.
     for (size_t i = 0; i < TASK_FILE_NR; i++) {
         file_t *file = task->files[i];
         if (file) {
@@ -462,36 +443,73 @@ void task_exit(int status) {
         }
     }
 
+    if (task->ipwd) {
+        iput(task->ipwd);
+        task->ipwd = NULL;
+    }
+    if (task->iroot) {
+        iput(task->iroot);
+        task->iroot = NULL;
+    }
+    if (task->iexec) {
+        iput(task->iexec);
+        task->iexec = NULL;
+    }
+    if (task->pwd) {
+        kfree(task->pwd);
+        task->pwd = NULL;
+    }
+
+    if (task->fpu) {
+        kfree(task->fpu);
+        task->fpu = NULL;
+        task->flags &= ~(TASK_FPU_USED | TASK_FPU_ENABLED);
+    }
+
+    if (task->vmap && task->vmap != &kernel_map) {
+        if (task->vmap->bits) {
+            free_kpage((u32)task->vmap->bits, 1);
+        }
+        kfree(task->vmap);
+        task->vmap = &kernel_map;
+    }
+
+    // 3. Destroy user address space and switch CR3 & task->pde to KERNEL_PAGE_DIR
+    //    atomically before releasing the old page directory frame.
+    free_pde();
 
     LOGK("task %s 0x%p exit...\n", task->name, task);
 
-    // 3. Disable interrupts and transition to TASK_DIED only after all
-    // potentially-blocking cleanup (iput/bwrite/mutex/LOGK) is done; otherwise
-    // a wakeup inside cleanup resets state to TASK_RUNNING and schedule()
-    // would re-enqueue this dying task and return to user mode.
+    // 4. Atomic zombie transition (no further blocking): reparent children,
+    //    publish final exit_status, enter TASK_DIED, notify parent (SIGCHLD
+    //    and waitpid wakeup), then schedule away permanently.
     (void)irqsave();
 
     task_t *parent = tasks_table[task->ppid];
     if (!parent) parent = tasks_table[1]; // Fallback to Init
+    task->ppid = parent->pid;
 
+    bool adopted_zombie = false;
     while (!list_empty(&task->children)) {
         list_node_t *node = list_pop(&task->children);
         task_t *child = list_entry(node, task_t, sibling);
         child->ppid = parent->pid;
         list_pushback(&parent->children, &child->sibling);
+        if (child->state == TASK_DIED)
+            adopted_zombie = true;
     }
 
     task->exit_status = status;
     task->state = TASK_DIED;
 
-    // 4. 通知父进程
-    // 如果父进程正在等待 (WAITING) 且条件满足，则唤醒它
+    task_notify_parent(task);
+
     if (parent->state == TASK_WAITING &&
-       (parent->waitpid == -1 || parent->waitpid == task->pid)) {
+       (parent->waitpid == -1 || parent->waitpid == task->pid ||
+        (adopted_zombie && parent->waitpid == -1))) {
         task_unblock(parent, EOK);
     }
 
-    // 5. 调度 (永不返回)
     schedule();
     panic("task_exit: schedule returned to dead task %s\n", task->name);
 }

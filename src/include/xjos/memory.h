@@ -95,5 +95,7 @@ void free_pde();
 u32 get_paddr(u32 vaddr);
 
 bool memory_access(void *vaddr, size_t size, bool write, bool user);
+u8 memory_page_refcount(u32 paddr);
+u32 memory_free_pages(void);
 
 #endif /* XJOS_MEMORY_H */

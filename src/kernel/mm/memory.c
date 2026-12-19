@@ -6,6 +6,7 @@
 #include <xjos/string.h>
 #include <xjos/bitmap.h>
 #include <xjos/task.h>
+#include <xjos/interrupt.h>
 #include <xjos/syscall_nr.h>
 #include <fs/fs.h>
 #include <xjos/printk.h>
@@ -596,14 +597,36 @@ static u32 copy_page(u32 src_vaddr) {
 }
 
 
+u8 memory_page_refcount(u32 paddr) {
+    u32 idx = IDX(paddr);
+    if (idx >= total_pages)
+        return 0;
+    return memory_map[idx];
+}
+
+u32 memory_free_pages(void) {
+    return free_pages;
+}
+
 void free_pde() {
     task_t *task = running_task();
 
     assert(task->uid != KERNEL_USER);
 
+    irqsave_t intr = irqsave();
+    u32 old_pde = task->pde;
+    if (old_pde == KERNEL_PAGE_DIR) {
+        irqrestore(intr);
+        return;
+    }
+
+    // Recursive mappings (0xFFC00000..0xFFFFFFFF) require CR3 == old_pde.
+    assert(get_cr3() == old_pde);
+    assert(memory_page_refcount(old_pde) > 0);
+
     page_entry_t *pde = get_pde();
-    
-    // pde 2 - 1022
+
+    // Release all user-space pages and page tables while CR3 still points to old_pde.
     for (size_t didx = (sizeof(KERNEL_PAGE_TABLE) / 4); didx < USER_STACK_TOP >> 22; didx++) {
         page_entry_t *dentry = &pde[didx];
         if (!dentry->present)
@@ -611,21 +634,30 @@ void free_pde() {
 
         page_entry_t *pte = (page_entry_t *)(PDE_MASK | didx << 12);
 
-        // pte 0 - 1023
-        for (size_t titx = 0; titx < 1024; titx++) { 
+        for (size_t titx = 0; titx < 1024; titx++) {
             page_entry_t *entry = &pte[titx];
             if (!entry->present)
                 continue;
 
             assert(memory_map[entry->index] > 0);
-            put_page(PAGE(entry->index));   // free page
+            put_page(PAGE(entry->index));
         }
 
-        put_page(PAGE(dentry->index));      // free page table
+        put_page(PAGE(dentry->index));
+        dentry->present = 0;
     }
 
-    free_kpage(task->pde, 1);               // free pde
-    LOGK("free pages %d\n", free_pages);
+    // Switch task->pde and CR3 to KERNEL_PAGE_DIR before freeing old_pde so
+    // hardware CR3 never references a freed page and task_activate() can never
+    // reload old_pde if the exiting task is rescheduled later.
+    task->pde = KERNEL_PAGE_DIR;
+    set_cr3(KERNEL_PAGE_DIR);
+    free_kpage(old_pde, 1);
+
+    u32 pages_left = free_pages;
+    irqrestore(intr);
+
+    LOGK("free pages %d\n", pages_left);
 }
 
 

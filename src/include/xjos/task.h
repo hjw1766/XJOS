@@ -36,6 +36,7 @@ typedef enum {
     TASK_SLEEPING,      // 睡眠 (等待时间到达)
     TASK_WAITING,       // 等待子进程退出 (waitpid)
     TASK_DIED,          // 僵尸状态
+    TASK_INTERRUPTIBLE,  // 可被未屏蔽、非忽略信号打断的等待队列
 } task_state_t;
 
 typedef enum task_flag_t {
@@ -190,6 +191,8 @@ void task_sleep(u32 ms);
 int task_block(task_t *task, list_t *blist, task_state_t state, int timeout_ms);
 void task_unblock(task_t *task, int reason);
 void task_activate(task_t *task);
+bool task_signal_pending(task_t *task);
+void task_post_signal(task_t *task, int sig);
 
 pid_t task_fork();
 void task_exit(int status);

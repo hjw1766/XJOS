@@ -1,4 +1,5 @@
 #include <xjos/signal.h>
+#include <xjos/interrupt.h>
 #include <xjos/task.h>
 #include <xjos/memory.h>
 #include <xjos/assert.h>
@@ -78,6 +79,33 @@ int sys_sigaction(int sig, sigaction_t *action, sigaction_t *oldaction) {
     return 0;
 }
 
+// Use the same dispositions for the pre-sleep check and for signals posted
+// after the task has blocked. Default SIGCHLD must not interrupt a pipe read.
+static bool signal_ignored(task_t *task, int sig) {
+    sigaction_t *action = &task->actions[sig - 1];
+    return action->handler == SIG_IGN ||
+           (sig == SIGCHLD && action->handler == SIG_DFL);
+}
+
+bool task_signal_pending(task_t *task) {
+    if (task->uid == KERNEL_USER || (task->flags & TASK_EXITING))
+        return false;
+    u32 pending = task->signal & ~task->blocked;
+    for (int sig = MINSIG; pending && sig <= MAXSIG; sig++) {
+        if ((pending & SIGMASK(sig)) && !signal_ignored(task, sig))
+            return true;
+    }
+    return false;
+}
+
+void task_post_signal(task_t *task, int sig) {
+    irqsave_t saved = irqsave();
+    task->signal |= SIGMASK(sig);
+    if (task->state == TASK_INTERRUPTIBLE && task_signal_pending(task))
+        task_unblock(task, -EINTR);
+    irqrestore(saved);
+}
+
 int sys_kill(pid_t pid, int sig) {
     if (sig < MINSIG || sig > MAXSIG)
         return EOF;
@@ -91,7 +119,7 @@ int sys_kill(pid_t pid, int sig) {
         return EOF; // 不允许杀死 init 进程
 
     LOGK("kill task %s pid %d signal %d\n", task->name, pid, sig);
-    task->signal |= SIGMASK(sig);
+    task_post_signal(task, sig);
     if (task->state == TASK_WAITING || task->state == TASK_SLEEPING) {
         task_unblock(task, -EINTR);
     }
@@ -122,10 +150,8 @@ void task_signal() {
 
     sigaction_t *action = &task->actions[sig - 1];
 
-    if (action->handler == SIG_IGN)
-        return; // 忽略信号
-    if (action->handler == SIG_DFL && sig == SIGCHLD)
-        return; // 默认处理子进程状态变化信号 (SIGCHLD) 是忽略
+    if (signal_ignored(task, sig))
+        return;
     if (action->handler == SIG_DFL)
         task_exit(SIGMASK(sig)); // 默认处理是终止进程，退出状态码为信号位
 

@@ -299,7 +299,7 @@ static void task_kill_session(task_t *task) {
 
         if (task == child || task->sid != child->sid) continue;
 
-        child->signal |= SIGMASK(SIGHUP);
+        task_post_signal(child, SIGHUP);
     }
 }
 
@@ -321,7 +321,7 @@ static void task_notify_parent(task_t *task) {
         if (parent->pid != task->ppid) continue;
 
         // notify parent
-        parent->signal |= SIGMASK(SIGCHLD);
+        task_post_signal(parent, SIGCHLD);
         return;
     }
 

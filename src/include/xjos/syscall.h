@@ -6,6 +6,7 @@
 // Kernel code should call internal sys_* handlers directly.
 #ifndef __KERNEL__
 u32 test();
+u32 test_cmd(u32 cmd);
 void yield();
 void sleep(u32 ms);
 

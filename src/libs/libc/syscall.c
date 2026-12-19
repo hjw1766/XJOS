@@ -86,7 +86,11 @@ static _inline u32 _syscall6(u32 nr, u32 arg1, u32 arg2, u32 arg3, u32 arg4, u32
 
 
 u32 test() {
-    return _syscall0(SYS_NR_TEST);
+    return _syscall1(SYS_NR_TEST, 0);
+}
+
+u32 test_cmd(u32 cmd) {
+    return _syscall1(SYS_NR_TEST, cmd);
 }
 
 

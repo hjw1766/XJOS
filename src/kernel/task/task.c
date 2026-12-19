@@ -474,9 +474,19 @@ void task_exit(int status) {
         task->vmap = &kernel_map;
     }
 
+#ifdef XJOS_KERNEL_SELFTEST
+    extern u32 task_exit_selftest_pre_pde(task_t *task);
+    extern void task_exit_selftest_post_pde(task_t *task, u32 old_pde);
+    u32 selftest_old_pde = task_exit_selftest_pre_pde(task);
+#endif
+
     // 3. Destroy user address space and switch CR3 & task->pde to KERNEL_PAGE_DIR
     //    atomically before releasing the old page directory frame.
     free_pde();
+
+#ifdef XJOS_KERNEL_SELFTEST
+    task_exit_selftest_post_pde(task, selftest_old_pde);
+#endif
 
     LOGK("task %s 0x%p exit...\n", task->name, task);
 

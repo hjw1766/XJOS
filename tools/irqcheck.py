@@ -40,9 +40,12 @@ KIRQ_CASES = (
 PROC_CASES = (
     "proc_fork_exec_wait",
     "proc_exit_status",
+    "proc_exit_dirty_file",
+    "proc_exit_concurrent",
     "proc_waitpid_order",
     "proc_waitpid_nochild",
     "proc_sleep_wakeup",
+    "proc_resource_recycle",
 )
 
 
@@ -250,13 +253,75 @@ def run_irqcheck(build_dir, timeout, diag_root, verbose):
                     )
                 mark("serial_burst_and_shell_alive", "2048B COM1 + 2048B COM2 + shell OK")
 
-                # 10. Timer, sleep, fork, waitpid no regression
+                # 10. Snapshot kernel resources before process/exit stress
+                kres_re = re.compile(
+                    r"@@KRES:free_pages=(\d+):tasks=(\d+):files=(\d+):inodes=(\d+)@@"
+                )
+                off_b = len(sess.read_serial_bytes())
+                sess.send_line("/bin/regtest kres > /dev/com1")
+                seg_b = sess.wait_for_serial_marker(
+                    "@@KRES_DONE:0@@", offset=off_b, timeout=15.0, context="kres before"
+                )
+                mb = kres_re.search(seg_b)
+                if not mb:
+                    raise AssertionMismatchError("missing @@KRES before snapshot@@")
+                kres_before = tuple(int(mb.group(i)) for i in range(1, 5))
+
+                # 11. Controlled blocking cleanup + post-PDE CR3 verification
+                off_eb = len(sess.read_serial_bytes())
+                sess.run_regtest_suite(
+                    "exit_block",
+                    expected_cases=("exit_cleanup_block_hook",),
+                    timeout=min(30.0, timeout),
+                )
+                eb_log = sess.read_serial_text(offset=off_eb)
+                if not re.search(r"@@KEXIT_HOOK:pre_pde:pid=\d+:wait_res=-62:pde_ok=1@@", eb_log):
+                    raise AssertionMismatchError(
+                        "missing pre-PDE exit blocking hook evidence in serial log"
+                    )
+                if not re.search(r"@@KEXIT_HOOK:post_pde:pid=\d+:cr3=0x1000:old_pde_ref=0:0@@", eb_log):
+                    raise AssertionMismatchError(
+                        "missing post-PDE CR3=0x1000 & freed old_pde evidence in serial log"
+                    )
+                mark("exit_blocking_and_cr3_switch", "pre+post PDE hooks verified")
+
+                # 12. Full proc regression (exit codes, dirty file, concurrent, recycle, sleep)
                 sess.run_regtest_suite(
                     "proc",
                     expected_cases=PROC_CASES,
-                    timeout=min(60.0, timeout),
+                    timeout=min(90.0, timeout),
                 )
-                mark("timer_sleep_fork_waitpid_no_regression", "5/5 proc cases")
+                mark("timer_sleep_fork_waitpid_no_regression", "%d/%d proc cases" % (len(PROC_CASES), len(PROC_CASES)))
+
+                # 13. Snapshot kernel resources after 60+ fork/exec/exit cycles and verify no leak
+                off_a = len(sess.read_serial_bytes())
+                sess.send_line("/bin/regtest kres > /dev/com1")
+                seg_a = sess.wait_for_serial_marker(
+                    "@@KRES_DONE:0@@", offset=off_a, timeout=15.0, context="kres after"
+                )
+                ma = kres_re.search(seg_a)
+                if not ma:
+                    raise AssertionMismatchError("missing @@KRES after snapshot@@")
+                kres_after = tuple(int(ma.group(i)) for i in range(1, 5))
+
+                pages_b, tasks_b, files_b, inodes_b = kres_before
+                pages_a, tasks_a, files_a, inodes_a = kres_after
+                if tasks_a != tasks_b or files_a != files_b or inodes_a != inodes_b:
+                    raise AssertionMismatchError(
+                        "resource leak detected: before(pages=%d,tasks=%d,files=%d,inodes=%d) "
+                        "after(pages=%d,tasks=%d,files=%d,inodes=%d)"
+                        % (pages_b, tasks_b, files_b, inodes_b, pages_a, tasks_a, files_a, inodes_a)
+                    )
+                if abs(pages_a - pages_b) > 2:
+                    raise AssertionMismatchError(
+                        "free_pages drifted beyond tolerance: before=%d after=%d"
+                        % (pages_b, pages_a)
+                    )
+                mark(
+                    "kernel_resource_no_leak",
+                    "pages %d->%d tasks %d files %d inodes %d"
+                    % (pages_b, pages_a, tasks_a, files_a, inodes_a),
+                )
 
                 sess.check_vga_clean(context="irqcheck final check")
 

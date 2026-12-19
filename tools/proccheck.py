@@ -22,9 +22,12 @@ from qemu_harness import (  # noqa: E402
 PROC_CASES = (
     "proc_fork_exec_wait",
     "proc_exit_status",
+    "proc_exit_dirty_file",
+    "proc_exit_concurrent",
     "proc_waitpid_order",
     "proc_waitpid_nochild",
     "proc_sleep_wakeup",
+    "proc_resource_recycle",
 )
 
 

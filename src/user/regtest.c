@@ -332,49 +332,241 @@ static void test_proc_fork_exec_wait(char **envp) {
 
 static void test_proc_exit_status(char **envp) {
     char msg[128];
-    const int codes[4] = {0, 7, 42, 123};
+    const int codes[6] = {0, 1, 7, 19, 42, 123};
+    const char *code_strs[6] = {"0", "1", "7", "19", "42", "123"};
 
-    for (int i = 0; i < 4; i++) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            report_fail("proc_exit_status", "fork_failed");
-            return;
-        }
-        if (pid == 0) {
-            exit(codes[i]);
-        }
-        int32 st = -999;
-        pid_t wr = waitpid(pid, &st);
-        if (wr != pid || st != codes[i]) {
-            sprintf(msg, "direct_code=%d_wr=%d_st=%d", codes[i], wr, st);
-            report_fail("proc_exit_status", msg);
-            return;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 6; i++) {
+            pid_t pid = fork();
+            if (pid < 0) {
+                report_fail("proc_exit_status", "fork_failed");
+                return;
+            }
+            if (pid == 0) {
+                exit(codes[i]);
+            }
+            int32 st = -999;
+            pid_t wr = waitpid(pid, &st);
+            if (wr != pid || st != codes[i]) {
+                sprintf(msg, "direct_r%d_code=%d_wr=%d_st=%d", round, codes[i], wr, st);
+                report_fail("proc_exit_status", msg);
+                return;
+            }
         }
     }
 
-    const char *exec_codes[2] = {"42", "9"};
-    const int exec_expect[2] = {42, 9};
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 6; i++) {
         pid_t pid = fork();
         if (pid < 0) {
             report_fail("proc_exit_status", "fork_exec_failed");
             return;
         }
         if (pid == 0) {
-            char *argv[] = {"regtest", "_exit", (char *)exec_codes[i], NULL};
+            char *argv[] = {"regtest", "_exit", (char *)code_strs[i], NULL};
             execve("/bin/regtest", argv, envp);
             exit(99);
         }
         int32 st = -999;
         pid_t wr = waitpid(pid, &st);
-        if (wr != pid || st != exec_expect[i]) {
-            sprintf(msg, "exec_code=%d_wr=%d_st=%d", exec_expect[i], wr, st);
+        if (wr != pid || st != codes[i]) {
+            sprintf(msg, "exec_code=%d_wr=%d_st=%d", codes[i], wr, st);
             report_fail("proc_exit_status", msg);
             return;
         }
     }
 
-    report_pass("proc_exit_status", "direct_0_7_42_123_and_exec_42_9_ok");
+    report_pass("proc_exit_status", "direct_x2_and_exec_0_1_7_19_42_123_ok");
+}
+
+static void test_proc_exit_dirty_file(void) {
+    char msg[128];
+    char buf[64];
+
+    // Part A: keep newly written file descriptor open and exit(7) directly.
+    (void)unlink("/mnt/rt_dirty.txt");
+    pid_t pid = fork();
+    if (pid < 0) {
+        report_fail("proc_exit_dirty_file", "fork_a_failed");
+        return;
+    }
+    if (pid == 0) {
+        fd_t fd = open("/mnt/rt_dirty.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd < 0) exit(91);
+        if (write(fd, "DIRTY_EXIT_OK\n", 14) != 14) exit(92);
+        // Intentionally leave fd open so task_exit closes it.
+        exit(7);
+    }
+    int32 st = -999;
+    pid_t wr = waitpid(pid, &st);
+    int r = read_all_file("/mnt/rt_dirty.txt", buf, sizeof(buf));
+    (void)unlink("/mnt/rt_dirty.txt");
+    if (wr != pid || st != 7 || r != 14 || strcmp(buf, "DIRTY_EXIT_OK\n") != 0) {
+        sprintf(msg, "partA_wr=%d_st=%d_r=%d", wr, st, r);
+        report_fail("proc_exit_dirty_file", msg);
+        return;
+    }
+
+    // Part B: unlink while fd stays open, forcing task_exit -> sys_close ->
+    // minix_close -> minix_truncate -> bwrite -> ide_pio_write -> task_block!
+    const int bcodes[3] = {7, 19, 42};
+    for (int i = 0; i < 3; i++) {
+        pid_t cpid = fork();
+        if (cpid < 0) {
+            report_fail("proc_exit_dirty_file", "fork_b_failed");
+            return;
+        }
+        if (cpid == 0) {
+            fd_t fd = open("/mnt/rt_unlk.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (fd < 0) exit(93);
+            if (write(fd, "UNLINK_BLOCK\n", 13) != 13) exit(94);
+            if (unlink("/mnt/rt_unlk.txt") != 0) exit(95);
+            exit(bcodes[i]);
+        }
+        st = -999;
+        wr = waitpid(cpid, &st);
+        if (wr != cpid || st != bcodes[i]) {
+            sprintf(msg, "partB_code=%d_wr=%d_st=%d", bcodes[i], wr, st);
+            report_fail("proc_exit_dirty_file", msg);
+            return;
+        }
+        fd_t chk = open("/mnt/rt_unlk.txt", O_RDONLY, 0);
+        if (chk >= 0) {
+            close(chk);
+            report_fail("proc_exit_dirty_file", "unlinked_file_still_exists");
+            return;
+        }
+    }
+
+    report_pass("proc_exit_dirty_file", "open_dirty_7_and_unlink_block_7_19_42_ok");
+}
+
+static void test_proc_exit_concurrent(void) {
+    char msg[128];
+    const int n = 6;
+    const int codes[6] = {1, 7, 19, 42, 77, 123};
+    const int reap_order[6] = {5, 2, 0, 4, 1, 3};
+    pid_t pids[6];
+
+    for (int i = 0; i < n; i++) {
+        char path[32];
+        sprintf(path, "/mnt/rt_c%d.txt", i);
+        (void)unlink(path);
+    }
+
+    for (int i = 0; i < n; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            report_fail("proc_exit_concurrent", "fork_failed");
+            return;
+        }
+        if (pid == 0) {
+            char path[32];
+            char upath[32];
+            char payload[16];
+            sprintf(path, "/mnt/rt_c%d.txt", i);
+            int plen = sprintf(payload, "C%d_OK\n", i);
+            fd_t fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (fd < 0) exit(91);
+            if (write(fd, payload, plen) != plen) exit(92);
+
+            // Half the children also hold an unlinked open file so exit cleanup
+            // blocks on IDE bwrite concurrently with siblings exiting.
+            if ((i & 1) == 0) {
+                sprintf(upath, "/mnt/rt_u%d.txt", i);
+                fd_t ufd = open(upath, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                if (ufd < 0) exit(93);
+                (void)write(ufd, "TMP\n", 4);
+                (void)unlink(upath);
+            }
+
+            sleep((u32)((n - i) * 20));
+            exit(codes[i]);
+        }
+        pids[i] = pid;
+    }
+
+    for (int k = 0; k < n; k++) {
+        int idx = reap_order[k];
+        int32 st = -999;
+        pid_t wr = waitpid(pids[idx], &st);
+        if (wr != pids[idx] || st != codes[idx]) {
+            sprintf(msg, "idx=%d_expect=%d_wr=%d_st=%d", idx, codes[idx], wr, st);
+            report_fail("proc_exit_concurrent", msg);
+            return;
+        }
+    }
+
+    for (int i = 0; i < n; i++) {
+        char path[32];
+        char expect[16];
+        char buf[32];
+        sprintf(path, "/mnt/rt_c%d.txt", i);
+        sprintf(expect, "C%d_OK\n", i);
+        int r = read_all_file(path, buf, sizeof(buf));
+        (void)unlink(path);
+        if (r <= 0 || strcmp(buf, expect) != 0) {
+            sprintf(msg, "file_c%d_mismatch_r=%d", i, r);
+            report_fail("proc_exit_concurrent", msg);
+            return;
+        }
+    }
+
+    report_pass("proc_exit_concurrent", "6_concurrent_children_pid_status_files_ok");
+}
+
+static void test_proc_resource_recycle(char **envp) {
+    char msg[128];
+    const int rounds = 20;
+    const char *code_strs[4] = {"1", "7", "19", "42"};
+    const int code_vals[4] = {1, 7, 19, 42};
+
+    for (int i = 0; i < rounds; i++) {
+        int idx = i & 3;
+
+        // 1. fork + execve + exit + waitpid
+        pid_t pid = fork();
+        if (pid < 0) {
+            sprintf(msg, "exec_fork_failed_i=%d", i);
+            report_fail("proc_resource_recycle", msg);
+            return;
+        }
+        if (pid == 0) {
+            char *argv[] = {"regtest", "_exit", (char *)code_strs[idx], NULL};
+            execve("/bin/regtest", argv, envp);
+            exit(99);
+        }
+        int32 st = -999;
+        pid_t wr = waitpid(pid, &st);
+        if (wr != pid || st != code_vals[idx]) {
+            sprintf(msg, "exec_i=%d_wr=%d_st=%d_exp=%d", i, wr, st, code_vals[idx]);
+            report_fail("proc_resource_recycle", msg);
+            return;
+        }
+
+        // 2. fork + open/write/unlink-while-open + exit + waitpid
+        pid = fork();
+        if (pid < 0) {
+            sprintf(msg, "file_fork_failed_i=%d", i);
+            report_fail("proc_resource_recycle", msg);
+            return;
+        }
+        if (pid == 0) {
+            fd_t fd = open("/mnt/rt_rec.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (fd < 0) exit(91);
+            (void)write(fd, "REC\n", 4);
+            (void)unlink("/mnt/rt_rec.txt");
+            exit(code_vals[idx]);
+        }
+        st = -999;
+        wr = waitpid(pid, &st);
+        if (wr != pid || st != code_vals[idx]) {
+            sprintf(msg, "file_i=%d_wr=%d_st=%d_exp=%d", i, wr, st, code_vals[idx]);
+            report_fail("proc_resource_recycle", msg);
+            return;
+        }
+    }
+
+    report_pass("proc_resource_recycle", "40_fork_exec_file_exit_cycles_ok");
 }
 
 static void test_proc_waitpid_order(void) {
@@ -653,11 +845,52 @@ int main(int argc, char **argv, char **envp) {
     if (strcmp(argv[1], "proc") == 0) {
         test_proc_fork_exec_wait(use_envp);
         test_proc_exit_status(use_envp);
+        test_proc_exit_dirty_file();
+        test_proc_exit_concurrent();
         test_proc_waitpid_order();
         test_proc_waitpid_nochild();
         test_proc_sleep_wakeup();
+        test_proc_resource_recycle(use_envp);
         printf("@@SUITE_SUMMARY:proc:%d:%d@@\n", passed_cnt, failed_cnt);
         return failed_cnt ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "exit_block") == 0) {
+        if ((int)test_cmd(1) != 0) {
+            report_fail("exit_cleanup_block_hook", "arm_failed");
+        } else {
+            pid_t pid = fork();
+            if (pid < 0) {
+                report_fail("exit_cleanup_block_hook", "fork_failed");
+            } else if (pid == 0) {
+                fd_t fd = open("/mnt/rt_eblk.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                if (fd >= 0) {
+                    (void)write(fd, "EBLK\n", 5);
+                    (void)unlink("/mnt/rt_eblk.txt");
+                }
+                exit(7);
+            } else {
+                int32 st = -999;
+                pid_t wr = waitpid(pid, &st);
+                if (wr == pid && st == 7) {
+                    char msg[64];
+                    sprintf(msg, "pid=%d_st=7_survived_pre_and_post_pde_block", wr);
+                    report_pass("exit_cleanup_block_hook", msg);
+                } else {
+                    char msg[64];
+                    sprintf(msg, "wr=%d_pid=%d_st=%d", wr, pid, st);
+                    report_fail("exit_cleanup_block_hook", msg);
+                }
+            }
+        }
+        printf("@@SUITE_SUMMARY:exit_block:%d:%d@@\n", passed_cnt, failed_cnt);
+        return failed_cnt ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "kres") == 0) {
+        int rc = (int)test_cmd(2);
+        printf("@@KRES_DONE:%d@@\n", rc);
+        return rc == 0 ? 0 : 1;
     }
 
     if (strcmp(argv[1], "irq") == 0) {

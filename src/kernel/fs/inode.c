@@ -113,3 +113,15 @@ void inode_init() {
         inode->wr_end = 0;
     }
 }
+
+
+#ifdef XJOS_KERNEL_SELFTEST
+u32 inode_active_count(void) {
+    u32 active = 0;
+    for (size_t i = 1; i < INODE_NR; i++) {
+        if (inode_table[i].type != FS_TYPE_NONE && inode_table[i].count > 0)
+            active++;
+    }
+    return active;
+}
+#endif

@@ -124,3 +124,14 @@ void file_init() {
         file->inode = NULL;
     }
 }
+
+#ifdef XJOS_KERNEL_SELFTEST
+u32 file_active_count(void) {
+    u32 active = 0;
+    for (size_t i = 0; i < FILE_NR; i++) {
+        if (file_table[i].count > 0)
+            active++;
+    }
+    return active;
+}
+#endif

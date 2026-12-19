@@ -138,20 +138,20 @@ void task_signal() {
         return;
     if (task->flags & TASK_EXITING)
         return;
-    int sig = 1;
-
-    for (; sig <= MAXSIG; sig++) {
-        if (map & SIGMASK(sig)) {
-            // 置空当前信号位
-            task->signal &= ~SIGMASK(sig); // 清除正在处理的信号位
+    // Drain ignored bits in this return path. An ignored low-numbered
+    // signal must not hide the signal that interrupted the system call.
+    int sig;
+    for (sig = MINSIG; sig <= MAXSIG; sig++) {
+        if (!(map & SIGMASK(sig)))
+            continue;
+        task->signal &= ~SIGMASK(sig);
+        if (!signal_ignored(task, sig))
             break;
-        }
     }
+    if (sig > MAXSIG)
+        return;
 
     sigaction_t *action = &task->actions[sig - 1];
-
-    if (signal_ignored(task, sig))
-        return;
     if (action->handler == SIG_DFL)
         task_exit(SIGMASK(sig)); // 默认处理是终止进程，退出状态码为信号位
 

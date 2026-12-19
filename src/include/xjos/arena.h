@@ -24,6 +24,7 @@ typedef struct {
     u32 magic;                  // magic number
 }arena_t;
 
+void *try_kmalloc(size_t size); // NULL on allocation failure
 void *kmalloc(size_t size);
 void kfree(void *ptr);
 

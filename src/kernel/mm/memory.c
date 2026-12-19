@@ -427,7 +427,7 @@ static u32 scan_page(bitmap_t *map, u32 count) {
 
 
 // alloc count contiguous kernel pages from the identity mapped pool
-u32 alloc_kpage(u32 count) {
+u32 try_alloc_kpage(u32 count) {
     assert(count > 0);
 
     u32 first = EOF;
@@ -443,10 +443,8 @@ u32 alloc_kpage(u32 count) {
         }
     }
 
-    if (run < count) {
-        LOGK("Alloc kernel pages %d requested, free pages %d\n", count, free_pages);
-        panic("Kernel page pool exhausted\n");
-    }
+    if (run < count)
+        return 0;
 
     for (u32 i = 0; i < count; i++) {
         memory_map[first + i] = 1;
@@ -459,6 +457,16 @@ u32 alloc_kpage(u32 count) {
     MM_TRACEK("Alloc kernel pages 0x%p count %d\n", vaddr, count);
     memset((void *)vaddr, 0, count * PAGE_SIZE);
     return vaddr;
+}
+
+
+u32 alloc_kpage(u32 count) {
+    u32 page = try_alloc_kpage(count);
+    if (!page) {
+        LOGK("Alloc kernel pages %d requested, free pages %d\n", count, free_pages);
+        panic("Kernel page pool exhausted\n");
+    }
+    return page;
 }
 
 

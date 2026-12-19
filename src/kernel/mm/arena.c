@@ -37,17 +37,21 @@ static arena_t *get_block_arena(block_t *block) {
 }
 
 
-void *kmalloc(size_t size) {
+void *try_kmalloc(size_t size) {
     arena_descriptor_t *desc = NULL;
     arena_t *arena;
     block_t *block;
     char *addr;
 
+    if (size > KERNEL_MEMORY_SIZE - sizeof(arena_t))
+        return NULL;
     if (size > 1024) {
         u32 asize = size + sizeof(arena_t);
         u32 count = div_round_up(asize, PAGE_SIZE);
 
-        arena = (arena_t *)alloc_kpage(count);
+        arena = (arena_t *)try_alloc_kpage(count);
+        if (!arena)
+            return NULL;
         memset(arena, 0, count * PAGE_SIZE);
         arena->large = true;
         arena->count = count;
@@ -69,7 +73,9 @@ void *kmalloc(size_t size) {
 
     // find free block
     if (list_empty(&desc->free_list)) {
-        arena = (arena_t *)alloc_kpage(1);
+        arena = (arena_t *)try_alloc_kpage(1);
+        if (!arena)
+            return NULL;
         memset(arena, 0, PAGE_SIZE);
 
         desc->page_count++;
@@ -95,6 +101,14 @@ void *kmalloc(size_t size) {
     arena->count--;
 
     return block;
+}
+
+
+void *kmalloc(size_t size) {
+    void *ptr = try_kmalloc(size);
+    if (!ptr)
+        panic("Kernel heap exhausted\n");
+    return ptr;
 }
 
 

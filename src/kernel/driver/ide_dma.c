@@ -117,6 +117,13 @@ err_t ide_dma_transfer(ide_disk_t *disk, void *buf, u8 count, idx_t lba, u8 bm_c
         ret = -EIO;
         goto rollback;
     }
+    // Require positive hardware completion evidence: BM_SR_INT must be latched,
+    // BM_SR_ACT must be cleared (full PRD transferred), and ATA must be !BSY.
+    if (!(bm_irq_status & BM_SR_INT) || (bm_irq_status & BM_SR_ACT) || (ata_status & IDE_SR_BSY)) {
+        LOGK("ide dma incomplete status ata=0x%02x bm=0x%02x\n", ata_status, bm_irq_status);
+        ret = -EIO;
+        goto rollback;
+    }
 
 rollback:
     // Stop Bus Master DMA first so hardware stops accessing buf before reset/unlock.

@@ -47,10 +47,18 @@ void ide_handler(int vector) {
     u32 payload = state;
     if (icomp->dma) {
         u8 bm_status = inb(ctrl->bmbase + BM_STATUS_REG);
-        // Ignore a spurious IRQ while Bus Master DMA has not raised BM_SR_INT
-        // and the drive is still busy transferring.
-        if (!(bm_status & BM_SR_INT) && (state & IDE_SR_BSY))
-            return;
+        bool bm_err = !!(bm_status & BM_SR_ERR);
+        bool ata_err = !(state & IDE_SR_BSY) && !!(state & (IDE_SR_ERR | IDE_SR_DWF));
+        bool bm_int = !!(bm_status & BM_SR_INT);
+
+        // Complete a Bus Master DMA request ONLY on a real error (BM_SR_ERR or
+        // ATA ERR/DWF when !BSY) OR when Bus Master latched BM_SR_INT with the
+        // drive no longer BSY. Ignore unrelated/spurious IRQs regardless of
+        // whether ATA reports BSY or DRDY while BM_SR_INT is unset.
+        if (!bm_err && !ata_err) {
+            if (!bm_int || (state & IDE_SR_BSY))
+                return;
+        }
         payload |= ((u32)bm_status << 8);
     }
 

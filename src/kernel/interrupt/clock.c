@@ -70,6 +70,9 @@ void clock_handler(int vector) {
 
     // 2. idle task check
     if (task == idle_task) {
+#ifdef XJOS_KERNEL_SELFTEST
+        sched_stats_on_idle_tick();
+#endif
         // if idle running, but other tasks ready (woken up or existing)
         if (cfs_task_count > 0) {
             schedule();
@@ -86,6 +89,9 @@ void clock_handler(int vector) {
     // if timeslice zero, OR
     // new task woken up (woken_up == true) AND ready queue not empty
     if (task->ticks <= 0 || (woken_up && cfs_task_count > 0)) {
+#ifdef XJOS_KERNEL_SELFTEST
+        sched_stats_on_preempt(task);
+#endif
         schedule();
     }
 }

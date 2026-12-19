@@ -62,6 +62,27 @@ typedef enum task_flag_t {
 |   stack (esp ptr)   | <--- Offset 0
 +---------------------+ <--- Page Start (Low Address, e.g., 0x1000) */
 
+#ifdef XJOS_KERNEL_SELFTEST
+typedef struct task_sched_stats_t {
+    u32 create_jiffies;      // jiffies when task entered initial TASK_READY
+    u32 state_since;         // jiffies at most recent scheduling state transition
+    u32 run_ticks;           // cumulative jiffies in TASK_RUNNING
+    u32 ready_ticks;         // cumulative jiffies in TASK_READY
+    u32 block_ticks;         // cumulative jiffies in BLOCKED/SLEEPING/WAITING/INTERRUPTIBLE
+    u32 exit_jiffies;        // jiffies when task transitioned to TASK_DIED
+    u32 wakeup_jiffies;      // jiffies at most recent task_unblock()
+    u32 wakeup_delay_ticks;  // cumulative wakeup-to-run latency (ticks)
+    u32 wakeup_delay_max;    // maximum single wakeup-to-run latency (ticks)
+    u32 wakeup_count;        // completed wakeups (unblock -> dispatch)
+    u32 dispatch_count;      // total dispatches onto CPU
+    u32 preempt_count;       // clock-triggered reschedules while RUNNING
+    u32 yield_count;         // voluntary task_yield() calls
+    u32 block_count;         // RUNNING -> blocked transitions
+    bool wakeup_pending;     // true between task_unblock() and next dispatch
+    bool active;             // true once task enters lifecycle tracking
+} task_sched_stats_t;
+#endif
+
 typedef void target_t(); // 任务入口函数类型
 
 // --------------------------------------------------------
@@ -125,6 +146,10 @@ typedef struct task_t {
     list_t children;         // 子进程链表头
     list_node_t sibling;     // 兄弟进程节点 (连接到父进程的 children 链表)
     
+#ifdef XJOS_KERNEL_SELFTEST
+    task_sched_stats_t stats; // 轻量级调度生命周期时间统计 (仅 KERNEL_SELFTEST)
+#endif
+
     // === 7. 边界哨兵 (必须在最后) ===
     // 如果内核栈溢出，栈是从高地址向低地址增长的，最先覆盖的就是这个字段。
     u32 magic;               

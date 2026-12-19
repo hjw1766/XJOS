@@ -24,6 +24,11 @@ enum {
     TEST_BUF_EXHAUST_END,
     TEST_BUF_SAME_BLOCK,
     TEST_PIPE_PEERS = 64, // add fd, query number waiting at the opposite end
+    TEST_SCHED_VERIFY = 96,
+    TEST_SCHED_KERNEL_CORE,
+    TEST_SCHED_JIFFIES,
+    TEST_SCHED_NICE_BASE = 128, // + (nice - NICE_MIN), 40 slots [128..167]
+    TEST_SCHED_STAT_BASE = 192, // + pid, 64 slots [192..255]
 };
 
 #ifdef __KERNEL__

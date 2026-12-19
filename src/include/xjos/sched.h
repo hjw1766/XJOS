@@ -72,4 +72,14 @@ u32 sched_get_total_weight(void);
 extern u32 volatile jiffies;
 extern u32 jiffy;
 
+#ifdef XJOS_KERNEL_SELFTEST
+void sched_stats_on_create(task_t *task);
+void sched_stats_on_unblock(task_t *task);
+void sched_stats_on_yield(task_t *task);
+void sched_stats_on_preempt(task_t *task);
+void sched_stats_on_idle_tick(void);
+bool sched_verify_invariants(void);
+int sched_test_command(u32 cmd);
+#endif
+
 #endif /* _XJOS_SCHED_H_ */

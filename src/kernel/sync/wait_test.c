@@ -7,6 +7,7 @@
 #include <xjos/completion.h>
 #include <xjos/wait_test.h>
 #include <xjos/errno.h>
+#include <xjos/sched.h>
 
 extern volatile u32 jiffies;
 extern u32 jiffy;
@@ -220,6 +221,8 @@ int wait_test_command(u32 cmd) {
     default:
         if (cmd >= TEST_PIPE_PEERS && cmd < TEST_PIPE_PEERS + TASK_FILE_NR)
             return pipe_test_peers(cmd - TEST_PIPE_PEERS);
+        if (cmd >= TEST_SCHED_VERIFY)
+            return sched_test_command(cmd);
         return -EINVAL;
     }
 }

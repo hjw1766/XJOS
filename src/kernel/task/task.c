@@ -146,12 +146,18 @@ void task_unblock(task_t *task, int reason) {
     task->wait_result = reason;
     task->state = TASK_READY;
 
+#ifdef XJOS_KERNEL_SELFTEST
+    sched_stats_on_unblock(task);
+#endif
     // the sleeper-fairness bonus is applied once, inside sched_wakeup_task()
     sched_wakeup_task(task);
 }
 
 void task_yield() {
     irqsave_t intr = irqsave();
+#ifdef XJOS_KERNEL_SELFTEST
+    sched_stats_on_yield(running_task());
+#endif
     schedule();
     irqrestore(intr);
 }
@@ -293,6 +299,9 @@ pid_t task_fork() {
 
     // 5. 加入就绪队列
     list_pushback(&parent->children, &child->sibling);
+#ifdef XJOS_KERNEL_SELFTEST
+    sched_stats_on_create(child);
+#endif
     sched_enqueue_task(child);
 
     // 父进程返回子进程 PID
@@ -416,6 +425,9 @@ static task_t *task_create(target_t target, const char *name, int nice, u32 uid)
 
     if (strcmp(name, "idle") != 0) {
         irqsave_t saved = irqsave();
+#ifdef XJOS_KERNEL_SELFTEST
+        sched_stats_on_create(task);
+#endif
         sched_enqueue_task(task);
         irqrestore(saved);
     }

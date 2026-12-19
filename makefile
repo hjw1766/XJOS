@@ -54,6 +54,7 @@ endif
 KERNEL_SELFTEST ?= 0
 ifeq ($(KERNEL_SELFTEST), 1)
 CFLAGS += -DXJOS_KERNEL_SELFTEST
+WAIT_TEST_OBJ := $(BUILD_DIR)/user/waittest.o
 endif
 
 # Assembler options (for kernel)
@@ -183,6 +184,8 @@ $(BUILD_DIR)/lib/libc.o: $(LIB_OBJS)
 	@$(LD) $(LIB_LDFLAGS) $^ -o $@
 
 .SECONDARY: $(BUILD_DIR)/user/init.o $(BUILD_DIR)/user/regtest.o
+
+$(BUILD_DIR)/user/regtest.out: $(WAIT_TEST_OBJ)
 
 $(BUILD_DIR)/user/%.out: \
 	$(BUILD_DIR)/user/%.o \

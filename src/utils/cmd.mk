@@ -55,14 +55,22 @@ proccheck: $(IMAGES)
 
 IRQTEST_BUILD_DIR ?= build-irqtest
 
-.PHONY: irqcheck
-irqcheck:
+.PHONY: selftest-image
+selftest-image:
 	@$(MAKE) --no-print-directory BUILD_DIR=$(IRQTEST_BUILD_DIR) KERNEL_SELFTEST=1 image
+
+.PHONY: waitcheck
+waitcheck: selftest-image
+	@python3 tools/waitcheck.py --build $(IRQTEST_BUILD_DIR)
+
+.PHONY: irqcheck
+irqcheck: selftest-image
 	@python3 tools/irqcheck.py --build $(IRQTEST_BUILD_DIR)
 
+# Both image recipes use /dev/loop0 and /mnt.
+.NOTPARALLEL: regression
 .PHONY: regression
-regression: $(IMAGES)
-	@$(MAKE) --no-print-directory BUILD_DIR=$(IRQTEST_BUILD_DIR) KERNEL_SELFTEST=1 image
+regression: $(IMAGES) selftest-image
 	@python3 tools/regression.py --build $(BUILD_DIR) --irq-build $(IRQTEST_BUILD_DIR)
 
 .PHONY: qemug

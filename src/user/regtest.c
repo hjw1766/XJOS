@@ -842,6 +842,13 @@ int main(int argc, char **argv, char **envp) {
         return failed_cnt ? 1 : 0;
     }
 
+#ifdef XJOS_KERNEL_SELFTEST
+    if (strcmp(argv[1], "wait") == 0) {
+        extern int run_wait_tests(void);
+        return run_wait_tests();
+    }
+#endif
+
     if (strcmp(argv[1], "proc") == 0) {
         test_proc_fork_exec_wait(use_envp);
         test_proc_exit_status(use_envp);

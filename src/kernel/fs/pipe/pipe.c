@@ -4,6 +4,7 @@
 #include <xjos/fifo.h>
 #include <xjos/interrupt.h>
 #include <xjos/wait.h>
+#include <xjos/wait_test.h>
 #include <xjos/assert.h>
 
 // An anonymous pipe owns one read file and one write file. Their descriptors
@@ -184,6 +185,19 @@ int sys_pipe(fd_t pipefd[2]) {
     pipefd[1] = wr;
     return EOK;
 }
+
+#ifdef XJOS_KERNEL_SELFTEST
+// The harness uses the parent's descriptor to prove its peers are asleep.
+int pipe_test_peers(fd_t fd) {
+    file_t *file;
+    if (fd_check(fd, &file) < EOK || file->inode->type != FS_TYPE_PIPE)
+        return -EBADF;
+    pipe_t *pipe = file->inode->desc;
+    wait_queue_t *peers = (file->flags & O_WRONLY) ? &pipe->readers : &pipe->writers;
+    assert(!get_interrupt_state());
+    return list_len(&peers->tasks);
+}
+#endif
 
 static fs_op_t pipe_op = {
     .mkfs = fs_default_nosys,

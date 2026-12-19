@@ -7,6 +7,7 @@
 #include <xjos/interrupt.h>
 #include <xjos/spinlock.h>
 #include <xjos/task.h>
+#include <xjos/wait_test.h>
 #include <xjos/memory.h>
 #include <xjos/assert.h>
 #include <xjos/net.h>
@@ -187,7 +188,7 @@ err_t sys_test(u32 cmd) {
     }
     if (cmd == 2)
         return log_kernel_resources();
-    return -EINVAL;
+    return wait_test_command(cmd);
 #else
     (void)cmd;
     char *ch = (char *)0xB8000;

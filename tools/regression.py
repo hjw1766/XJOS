@@ -17,7 +17,7 @@ def main():
     ap.add_argument(
         "--irq-build",
         default=os.environ.get("IRQTEST_BUILD_DIR", "build-irqtest"),
-        help="directory holding KERNEL_SELFTEST=1 images for irqcheck (default: build-irqtest)",
+        help="directory holding KERNEL_SELFTEST=1 images for irqcheck and waitcheck (default: build-irqtest)",
     )
     ap.add_argument(
         "--log-dir",
@@ -36,6 +36,7 @@ def main():
         ("fscheck", "fscheck.py", args.build),
         ("proccheck", "proccheck.py", args.build),
         ("irqcheck", "irqcheck.py", args.irq_build),
+        ("waitcheck", "waitcheck.py", args.irq_build),
     )
 
     tools_dir = os.path.dirname(os.path.abspath(__file__))

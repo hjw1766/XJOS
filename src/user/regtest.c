@@ -6,6 +6,7 @@
 #include <xjos/fcntl.h>
 #include <xjos/errno.h>
 #include <fs/stat.h>
+#include <xjos/signal.h>
 
 static char *default_envp[] = {
     "HOME=/",
@@ -618,6 +619,233 @@ static void test_proc_waitpid_nochild(void) {
     report_pass("proc_waitpid_nochild", "no_child_returns_negative");
 }
 
+
+static volatile int wait_sig_caught = 0;
+
+static void wait_sig_handler(int sig) {
+    (void)sig;
+    wait_sig_caught = 1;
+}
+
+static void test_proc_exec_fail_recovery(char **envp) {
+    char msg[128];
+    const char *bad1 = "/mnt/rt_bad1";
+    const char *bad2 = "/mnt/rt_bad2";
+    volatile u32 guard_a = 0x5A5A1234u;
+    char stack_buf[24];
+    strcpy(stack_buf, "STACK_INTACT");
+    pid_t my_pid = getpid();
+
+    // 1. ENOENT
+    char *av_missing[] = {"no_such", NULL};
+    int r_noent = execve("/bin/no_such_binary_p3", av_missing, envp);
+
+    // 2. EPERM on directory
+    char *av_dir[] = {"mnt", NULL};
+    int r_dir = execve("/mnt", av_dir, envp);
+
+    // 3. ENOEXEC on garbage file
+    (void)unlink((char *)bad1);
+    fd_t fd = open((char *)bad1, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    if (fd >= 0) {
+        (void)write(fd, "NOT_AN_ELF_FILE\n", 16);
+        close(fd);
+    }
+    char *av_b1[] = {"rt_bad1", NULL};
+    int r_bad1 = execve((char *)bad1, av_b1, envp);
+    (void)unlink((char *)bad1);
+
+    // 4. ENOEXEC on malformed ELF with out-of-range PT_LOAD vaddr (0x1000)
+    (void)unlink((char *)bad2);
+    u8 fake_elf[128];
+    memset(fake_elf, 0, sizeof(fake_elf));
+    fake_elf[0] = 0x7f; fake_elf[1] = 'E'; fake_elf[2] = 'L'; fake_elf[3] = 'F';
+    fake_elf[4] = 1; fake_elf[5] = 1; fake_elf[6] = 1; // 32-bit LE v1
+    *(u16 *)(fake_elf + 16) = 2;      // ET_EXEC
+    *(u16 *)(fake_elf + 18) = 3;      // EM_386
+    *(u32 *)(fake_elf + 20) = 1;      // EV_CURRENT
+    *(u32 *)(fake_elf + 24) = 0x1001000; // e_entry
+    *(u32 *)(fake_elf + 28) = 52;     // e_phoff
+    *(u16 *)(fake_elf + 42) = 32;     // e_phentsize
+    *(u16 *)(fake_elf + 44) = 1;      // e_phnum
+    // PT_LOAD with illegal vaddr 0x1000 (< USER_EXEC_ADDR)
+    *(u32 *)(fake_elf + 52 + 0) = 1;       // PT_LOAD
+    *(u32 *)(fake_elf + 52 + 4) = 0;       // p_offset
+    *(u32 *)(fake_elf + 52 + 8) = 0x1000;  // p_vaddr (illegal)
+    *(u32 *)(fake_elf + 52 + 16) = 64;     // p_filesz
+    *(u32 *)(fake_elf + 52 + 20) = 0x1000; // p_memsz
+    *(u32 *)(fake_elf + 52 + 28) = 0x1000; // p_align
+    fd = open((char *)bad2, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    if (fd >= 0) {
+        (void)write(fd, (char *)fake_elf, sizeof(fake_elf));
+        close(fd);
+    }
+    char *av_b2[] = {"rt_bad2", NULL};
+    int r_bad2 = execve((char *)bad2, av_b2, envp);
+    (void)unlink((char *)bad2);
+
+    // 5. E2BIG on > 64 arguments
+    char *big_av[67];
+    for (int i = 0; i < 66; i++) big_av[i] = "a";
+    big_av[66] = NULL;
+    int r_big = execve("/bin/echo", big_av, envp);
+
+    bool stack_ok = (guard_a == 0x5A5A1234u && strcmp(stack_buf, "STACK_INTACT") == 0 && getpid() == my_pid);
+
+    // 6. Successful execve resets caught handler (SIGUSR1 -> SIG_DFL) and preserves SIG_IGN (SIGUSR2)
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGUSR1, (int)wait_sig_handler);
+        signal(SIGUSR2, (int)SIG_IGN);
+        char *sig_av[] = {"regtest", "_exec_sigcheck", NULL};
+        execve("/bin/regtest", sig_av, envp);
+        exit(99);
+    }
+    int32 sig_st = -1;
+    pid_t wr = (pid > 0) ? waitpid(pid, &sig_st) : -1;
+    bool sig_ok = (pid > 0 && wr == pid && sig_st == (int32)SIGMASK(SIGUSR1));
+
+    if (r_noent != -ENOENT || r_dir != -EPERM || r_bad1 != -ENOEXEC ||
+        r_bad2 != -ENOEXEC || r_big != -E2BIG || !stack_ok || !sig_ok) {
+        sprintf(msg, "e=%d,%d,%d,%d,%d_stk=%d_sig=%d(%d)",
+                r_noent, r_dir, r_bad1, r_bad2, r_big, stack_ok ? 1 : 0, sig_ok ? 1 : 0, (int)sig_st);
+        report_fail("proc_exec_fail_recovery", msg);
+        return;
+    }
+    report_pass("proc_exec_fail_recovery", "enoent_eperm_enoexec_e2big_stack_sig_ok");
+}
+
+static void test_proc_orphan_reparent(void) {
+    char msg[128];
+    pid_t mid = fork();
+    if (mid < 0) {
+        report_fail("proc_orphan_reparent", "fork_mid_failed");
+        return;
+    }
+    if (mid == 0) {
+        // G1 exits immediately -> becomes zombie before mid exits (adopted zombie)
+        pid_t g1 = fork();
+        if (g1 == 0) exit(1);
+        // G2 sleeps 80ms -> exits after mid exits (adopted live orphan)
+        pid_t g2 = fork();
+        if (g2 == 0) {
+            sleep(80);
+            exit(2);
+        }
+        sleep(20);
+        exit(33); // exit WITHOUT waiting for G1 or G2
+    }
+
+    int32 st = -1;
+    pid_t wr = waitpid(mid, &st);
+    // Give G2 time to exit and PID 1 (/bin/init) time to reap both orphans
+    sleep(160);
+    int32 dummy = 0;
+    pid_t extra = waitpid(-1, &dummy);
+
+    if (wr != mid || st != 33 || extra != -ECHILD) {
+        sprintf(msg, "wr=%d_mid=%d_st=%d_extra=%d", wr, mid, (int)st, extra);
+        report_fail("proc_orphan_reparent", msg);
+        return;
+    }
+    report_pass("proc_orphan_reparent", "zombie_and_live_orphan_reparented_to_init");
+}
+
+static void test_proc_waitpid_edge_and_signal(void) {
+    char msg[128];
+    int32 st = 0;
+
+    pid_t r_inv1 = waitpid(9999, &st);
+    pid_t r_inv2 = waitpid(0, &st);
+    pid_t r_inv3 = waitpid(-5, &st);
+    pid_t r_fault = waitpid(-1, (int32 *)0x1234);
+
+    wait_sig_caught = 0;
+    signal(SIGUSR1, (int)wait_sig_handler);
+    pid_t helper = fork();
+    if (helper < 0) {
+        signal(SIGUSR1, (int)SIG_DFL);
+        report_fail("proc_waitpid_edge_and_signal", "fork_failed");
+        return;
+    }
+    if (helper == 0) {
+        sleep(40);
+        kill(getppid(), SIGUSR1);
+        sleep(60);
+        exit(44);
+    }
+
+    int32 hst = -1;
+    pid_t r_eintr = waitpid(helper, &hst);
+    int caught = wait_sig_caught;
+    pid_t r_reap = waitpid(helper, &hst);
+    signal(SIGUSR1, (int)SIG_DFL);
+
+    if (r_inv1 != -ECHILD || r_inv2 != -ECHILD || r_inv3 != -ECHILD ||
+        r_fault != -EFAULT || r_eintr != -EINTR || !caught ||
+        r_reap != helper || hst != 44) {
+        sprintf(msg, "inv=%d,%d,%d_flt=%d_intr=%d_c=%d_reap=%d_st=%d",
+                r_inv1, r_inv2, r_inv3, r_fault, r_eintr, caught, r_reap, (int)hst);
+        report_fail("proc_waitpid_edge_and_signal", msg);
+        return;
+    }
+    report_pass("proc_waitpid_edge_and_signal", "echild_efault_eintr_and_reap_ok");
+}
+
+static void test_proc_fork_slot_exhaust(void) {
+    char msg[128];
+    fd_t p[2];
+    if (pipe(p) != 0) {
+        report_fail("proc_fork_slot_exhaust", "pipe_failed");
+        return;
+    }
+
+    pid_t kids[64];
+    int n = 0;
+    pid_t fail_rc = 0;
+    while (n < 64) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            fail_rc = pid;
+            break;
+        }
+        if (pid == 0) {
+            close(p[1]);
+            char b = 0;
+            (void)read(p[0], &b, 1);
+            close(p[0]);
+            exit(0);
+        }
+        kids[n++] = pid;
+    }
+
+    // Wake all blocked children via pipe EOF and reap every one
+    close(p[1]);
+    int reaped = 0;
+    for (int i = 0; i < n; i++) {
+        int32 st = -1;
+        if (waitpid(kids[i], &st) == kids[i] && st == 0)
+            reaped++;
+    }
+    close(p[0]);
+
+    // Confirm task slots are immediately reusable after reaping
+    pid_t probe = fork();
+    int32 pst = -1;
+    bool reuse_ok = false;
+    if (probe == 0) exit(7);
+    if (probe > 0 && waitpid(probe, &pst) == probe && pst == 7)
+        reuse_ok = true;
+
+    if (fail_rc != -EAGAIN || n <= 0 || reaped != n || !reuse_ok) {
+        sprintf(msg, "rc=%d_n=%d_reaped=%d_reuse=%d", fail_rc, n, reaped, reuse_ok ? 1 : 0);
+        report_fail("proc_fork_slot_exhaust", msg);
+        return;
+    }
+    sprintf(msg, "exhausted_%d_slots_eagain_reused_ok", n);
+    report_pass("proc_fork_slot_exhaust", msg);
+}
+
 static void test_proc_sleep_wakeup(void) {
     char msg[128];
 
@@ -826,6 +1054,13 @@ int main(int argc, char **argv, char **envp) {
         return (argc >= 3) ? atoi(argv[2]) : 0;
     }
 
+    if (strcmp(argv[1], "_exec_sigcheck") == 0) {
+        // SIGUSR2 must still be SIG_IGN (survives); SIGUSR1 must be SIG_DFL (terminates)
+        kill(getpid(), SIGUSR2);
+        kill(getpid(), SIGUSR1);
+        return 88; // should never reach here
+    }
+
     if (strcmp(argv[1], "_stderr") == 0) {
         const char *text = (argc >= 3) ? argv[2] : "ERR_DEFAULT";
         write(STDERR_FILENO, (char *)text, (int)strlen(text));
@@ -882,6 +1117,10 @@ int main(int argc, char **argv, char **envp) {
         test_proc_waitpid_nochild();
         test_proc_sleep_wakeup();
         test_proc_resource_recycle(use_envp);
+        test_proc_exec_fail_recovery(use_envp);
+        test_proc_orphan_reparent();
+        test_proc_waitpid_edge_and_signal();
+        test_proc_fork_slot_exhaust();
         printf("@@SUITE_SUMMARY:proc:%d:%d@@\n", passed_cnt, failed_cnt);
         return failed_cnt ? 1 : 0;
     }

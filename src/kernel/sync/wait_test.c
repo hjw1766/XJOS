@@ -221,6 +221,10 @@ int wait_test_command(u32 cmd) {
     default:
         if (cmd >= TEST_PIPE_PEERS && cmd < TEST_PIPE_PEERS + TASK_FILE_NR)
             return pipe_test_peers(cmd - TEST_PIPE_PEERS);
+        if (cmd >= TEST_FORK_FAIL_BASE && cmd <= TEST_FORK_FAIL_BASE + 6) {
+            task_fork_set_fail_step((int)(cmd - TEST_FORK_FAIL_BASE));
+            return EOK;
+        }
         if (cmd >= TEST_SCHED_VERIFY)
             return sched_test_command(cmd);
         return -EINVAL;

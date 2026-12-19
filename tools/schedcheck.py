@@ -21,6 +21,7 @@ CASES = (
     "sched_mixed_block",
     "sched_nice_priority",
     "sched_fork_exit_recycle",
+    "sched_lifecycle_resources",
 )
 
 RESOURCES = re.compile(r"@@KRES:free_pages=(\d+):tasks=(\d+):files=(\d+):inodes=(\d+)@@")

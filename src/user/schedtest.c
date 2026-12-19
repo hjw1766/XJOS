@@ -300,6 +300,68 @@ static void case_fork_exit_recycle(void) {
     report("sched_fork_exit_recycle", ok && total == 24, msg);
 }
 
+
+static void case_lifecycle_resources(void) {
+    bool ok = true;
+    int bad_step = 0;
+
+    // Initialize FPU on parent so step 5 exercises real FPU copy rollback too.
+    asm volatile("fninit");
+
+    // 1. Exercise every fork failure rollback point (1=slot, 2=pwd, 3=vmap, 4=vmap_bits, 5=fpu, 6=copy_pde)
+    for (int step = 1; step <= 6; step++) {
+        if ((int)test_cmd(TEST_FORK_FAIL_BASE + (u32)step) != 0) {
+            ok = false;
+            bad_step = step;
+            break;
+        }
+        pid_t rc = fork();
+        int expect = (step == 1) ? -EAGAIN : -ENOMEM;
+        if (rc != expect) {
+            ok = false;
+            bad_step = step * 100 + (int)(-rc);
+            break;
+        }
+    }
+    (void)test_cmd(TEST_FORK_FAIL_BASE); // ensure cleared
+
+    // 2. mmap + execve address space reset (must not leak mapped pages)
+    pid_t ex = fork();
+    if (ex == 0) {
+        void *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, EOF, 0);
+        if ((int)m < 0) exit(91);
+        memset(m, 0xAB, 4 * 4096);
+        char *av[] = {"regtest", "_exit", "0", NULL};
+        char *ev[] = {"HOME=/", "PATH=/bin", NULL};
+        execve("/bin/regtest", av, ev);
+        exit(92);
+    }
+    int r_ex = (ex > 0) ? reap_and_stat(ex, 0) : -1;
+    if (r_ex < 0) ok = false;
+
+    // 3. Orphan reparenting to init + zombie reaping (verified by schedcheck resource snapshot!)
+    pid_t mid = fork();
+    if (mid == 0) {
+        pid_t g1 = fork();
+        if (g1 == 0) exit(1);
+        pid_t g2 = fork();
+        if (g2 == 0) {
+            sleep(60);
+            exit(2);
+        }
+        sleep(20);
+        exit(33);
+    }
+    int r_mid = (mid > 0) ? reap_and_stat(mid, 33) : -1;
+    sleep(150); // allow G2 to exit and init (PID 1) to reap both orphans
+    int vr = (int)test_cmd(TEST_SCHED_VERIFY);
+    ok = ok && r_mid >= 0 && vr == 0;
+
+    char msg[64];
+    sprintf(msg, "bad=%d_ex=%d_mid=%d_vr=%d", bad_step, r_ex, r_mid, vr);
+    report("sched_lifecycle_resources", ok, msg);
+}
+
 int run_sched_tests(void) {
     pass_cnt = 0;
     fail_cnt = 0;
@@ -310,6 +372,7 @@ int run_sched_tests(void) {
     case_mixed_block();
     case_nice_priority();
     case_fork_exit_recycle();
+    case_lifecycle_resources();
     printf("@@SUITE_SUMMARY:sched:%d:%d@@\n", pass_cnt, fail_cnt);
     return fail_cnt ? 1 : 0;
 }

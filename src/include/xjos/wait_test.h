@@ -29,6 +29,7 @@ enum {
     TEST_SCHED_JIFFIES,
     TEST_SCHED_NICE_BASE = 128, // + (nice - NICE_MIN), 40 slots [128..167]
     TEST_SCHED_STAT_BASE = 192, // + pid, 64 slots [192..255]
+    TEST_FORK_FAIL_BASE = 256,  // + step [0..6] one-shot fork fault injection
 };
 
 #ifdef __KERNEL__
@@ -39,6 +40,7 @@ int pipe_test_peers(fd_t fd);
 int device_test_all_idle(void);
 int ide_test_all_idle(void);
 int buffer_test_command(u32 cmd);
+void task_fork_set_fail_step(int step);
 #endif
 #endif
 #endif

@@ -28,6 +28,10 @@ PROC_CASES = (
     "proc_waitpid_nochild",
     "proc_sleep_wakeup",
     "proc_resource_recycle",
+    "proc_exec_fail_recovery",
+    "proc_orphan_reparent",
+    "proc_waitpid_edge_and_signal",
+    "proc_fork_slot_exhaust",
 )
 
 

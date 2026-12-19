@@ -1,7 +1,7 @@
 #include <hardware/io.h>
 #include <xjos/interrupt.h>
 #include <xjos/fifo.h>
-#include <xjos/task.h>
+#include <xjos/wait.h>
 #include <xjos/mutex.h>
 #include <xjos/assert.h>
 #include <drivers/device.h>
@@ -75,9 +75,9 @@ typedef struct serial_t {
     fifo_t rx_fifo;             // Receive ring buffer
     char rx_buf[BUF_LEN];       // Receive buffer storage
     mutex_t rlock;              // Serializes concurrent readers
-    task_t *rx_waiter;          // Task blocked waiting for RX data
+    wait_queue_t rx_wait;       // Reader waiting for RX data
     mutex_t wlock;              // Serializes concurrent writers
-    task_t *tx_waiter;          // Task blocked waiting for TX holding reg empty
+    wait_queue_t tx_wait;       // Writer waiting for THRE
 } serial_t;
 
 static const struct {
@@ -129,11 +129,8 @@ static void serial_recv_data(serial_t *serial) {
         received = true;
     }
 
-    if (received && serial->rx_waiter != NULL) {
-        task_t *waiter = serial->rx_waiter;
-        serial->rx_waiter = NULL;
-        task_unblock(waiter, EOK);
-    }
+    if (received)
+        wait_queue_wake_one(&serial->rx_wait, EOK);
 }
 
 static void serial_handler(int vector) {
@@ -163,11 +160,7 @@ static void serial_handler(int vector) {
             case IIR_THRI:
                 // Mask THRE immediately so idle UART never re-triggers continuously.
                 serial_disable_thri(serial);
-                if (serial->tx_waiter != NULL) {
-                    task_t *waiter = serial->tx_waiter;
-                    serial->tx_waiter = NULL;
-                    task_unblock(waiter, EOK);
-                }
+                wait_queue_wake_one(&serial->tx_wait, EOK);
                 break;
             case IIR_MSI:
                 // Reading MSR clears modem status interrupts.
@@ -190,91 +183,56 @@ int serial_read(serial_t *serial, char *buf, u32 count) {
     if (count == 0)
         return 0;
 
-    mutex_lock(&serial->rlock);
+    err_t rc = mutex_lock_interruptible(&serial->rlock);
+    if (rc < EOK)
+        return rc;
 
-    int nr = 0;
-    while (nr < (int)count) {
-        irqsave_t intr = irqsave();
-
-        while (fifo_empty(&serial->rx_fifo)) {
-            if (nr > 0) {
-                irqrestore(intr);
-                mutex_unlock(&serial->rlock);
-                return nr;
-            }
-
-            assert(serial->rx_waiter == NULL);
-            task_t *current = running_task();
-            serial->rx_waiter = current;
-            err_t ret = task_block(current, NULL, TASK_BLOCKED, TIMELESS);
-            if (serial->rx_waiter == current)
-                serial->rx_waiter = NULL;
-
-            if (ret < EOK || (current->signal & ~current->blocked)) {
-                irqrestore(intr);
-                mutex_unlock(&serial->rlock);
-                return ret < EOK ? ret : -EINTR;
-            }
-        }
-
-        while (nr < (int)count && !fifo_empty(&serial->rx_fifo)) {
-            buf[nr++] = fifo_get(&serial->rx_fifo);
-        }
-
-        irqrestore(intr);
-
-        if (nr > 0)
+    irqsave_t intr = irqsave();
+    while (fifo_empty(&serial->rx_fifo)) {
+        rc = wait_queue_sleep_locked(&serial->rx_wait, WAIT_INTERRUPTIBLE, TIMELESS);
+        if (rc < EOK)
             break;
     }
-
+    u32 nr = 0;
+    if (rc == EOK) {
+        while (nr < count && !fifo_empty(&serial->rx_fifo))
+            buf[nr++] = fifo_get(&serial->rx_fifo);
+    }
+    irqrestore(intr);
     mutex_unlock(&serial->rlock);
-    return nr;
+    return nr ? (int)nr : rc;
 }
 
 int serial_write(serial_t *serial, char *buf, u32 count) {
     if (!serial || !serial->present)
         return -ENODEV;
-    if (count == 0)
+    if (!count)
         return 0;
 
-    mutex_lock(&serial->wlock);
+    err_t rc = mutex_lock_interruptible(&serial->wlock);
+    if (rc < EOK)
+        return rc;
 
-    int nr = 0;
-    while (nr < (int)count) {
+    u32 nr = 0;
+    while (nr < count) {
         irqsave_t intr = irqsave();
-
         if (inb(serial->iobase + COM_LINE_STATUS) & LSR_THRE) {
             outb(serial->iobase + COM_DATA, buf[nr++]);
-            irqrestore(intr);
-            continue;
+        } else {
+            // IF stays clear from arming through enqueue. Hardware can still
+            // become ready in between, so sample LSR again before sleeping.
+            serial_enable_thri(serial);
+            if (!(inb(serial->iobase + COM_LINE_STATUS) & LSR_THRE))
+                rc = wait_queue_sleep_locked(&serial->tx_wait, WAIT_INTERRUPTIBLE, TIMELESS);
+            // Also disarm on immediate readiness or an interrupted wait.
+            serial_disable_thri(serial);
         }
-
-        assert(serial->tx_waiter == NULL);
-        task_t *current = running_task();
-        serial->tx_waiter = current;
-        serial_enable_thri(serial);
-
-        err_t ret = EOK;
-        // Re-check LSR_THRE after arming IER_THRI so we cannot miss the edge.
-        if (!(inb(serial->iobase + COM_LINE_STATUS) & LSR_THRE)) {
-            ret = task_block(current, NULL, TASK_BLOCKED, TIMELESS);
-        }
-
-        if (serial->tx_waiter == current)
-            serial->tx_waiter = NULL;
-        serial_disable_thri(serial);
-
-        if (ret < EOK || (current->signal & ~current->blocked)) {
-            irqrestore(intr);
-            mutex_unlock(&serial->wlock);
-            return nr > 0 ? nr : (ret < EOK ? ret : -EINTR);
-        }
-
         irqrestore(intr);
+        if (rc < EOK)
+            break;
     }
-
     mutex_unlock(&serial->wlock);
-    return nr;
+    return nr ? (int)nr : rc;
 }
 
 static int serial_dev_read(void *dev, void *buf, size_t count, idx_t idx, int flags) {
@@ -297,9 +255,9 @@ void serial_init() {
         serial->ier = 0;
         serial->present = false;
         fifo_init(&serial->rx_fifo, serial->rx_buf, BUF_LEN);
-        serial->rx_waiter = NULL;
+        wait_queue_init(&serial->rx_wait);
         mutex_init(&serial->rlock);
-        serial->tx_waiter = NULL;
+        wait_queue_init(&serial->tx_wait);
         mutex_init(&serial->wlock);
 
         // Disable all UART interrupts before probing/configuring.

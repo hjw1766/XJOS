@@ -39,11 +39,20 @@ enum device_cmd_t {
 #define DIRECT_UP 0
 #define DIRECT_DOWN 1
 
-// block device request
+// Unified device driver operation prototypes.
+// Return contract:
+// - DEV_CHAR read/write: count is bytes; return bytes transferred (>= 0) or -errno (< 0).
+// - DEV_BLOCK read/write: count and idx are 512B sectors; return EOK (0) or -errno (< 0).
+// - ioctl: return EOK (0) or non-negative query value (e.g. sector start/count), or -errno (< 0).
+// - Unsupported op (NULL) in device_ioctl/device_read/device_write returns EOF (-EEOF).
+typedef int (*device_ioctl_t)(void *dev, int cmd, void *args, int flags);
+typedef int (*device_read_t)(void *dev, void *buf, size_t count, idx_t idx, int flags);
+typedef int (*device_write_t)(void *dev, void *buf, size_t count, idx_t idx, int flags);
+
 typedef struct device_ops_t {
-    int (*ioctl)(void *dev, int cmd, void *args, int flags);
-    int (*read)(void *dev, void *buf, size_t count, idx_t idx, int flags);
-    int (*write)(void *dev, void *buf, size_t count, idx_t idx, int flags);
+    device_ioctl_t ioctl;
+    device_read_t read;
+    device_write_t write;
 } device_ops_t;
 
 typedef struct request_t {
@@ -74,11 +83,20 @@ typedef struct device_t {
     device_ops_t ops;
 } device_t;
 
+// initialize device table
+void device_init(void);
+
+// built-in device driver initialization entry points
+void keyboard_init(void);
+void serial_init(void);
+void ramdisk_init(void);
+void floppy_init(void);
+
 // install
 dev_t device_install(
     int type, int subtype,
-    void *ptr, char *name, dev_t parent,
-    device_ops_t *ops);
+    void *ptr, const char *name, dev_t parent,
+    const device_ops_t *ops);
 
 // According to subtype find the device
 device_t *device_find(int subtype, idx_t idx);

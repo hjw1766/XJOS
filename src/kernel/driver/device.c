@@ -12,7 +12,7 @@
 static device_t devices[DEVICE_NR];
 
 // get null device
-static device_t *get_null_device() {
+static device_t *get_null_device(void) {
     for (size_t i = 1; i < DEVICE_NR; i++) {
         device_t *device = &devices[i];
         if (device->type == DEV_NULL)
@@ -20,6 +20,7 @@ static device_t *get_null_device() {
     }
 
     panic("no more devices!!!");
+    return NULL;
 }
 
 int device_ioctl(dev_t dev, int cmd, void *args, int flags) {
@@ -38,8 +39,8 @@ static idx_t device_part_start(device_t *device) {
     if (device->type != DEV_BLOCK || !device->ops.ioctl)
         return 0;
 
-    idx_t start = device->ops.ioctl(device->ptr, DEV_CMD_SECTOR_START, 0, 0);
-    return start > 0 ? start : 0;
+    int start = device->ops.ioctl(device->ptr, DEV_CMD_SECTOR_START, NULL, 0);
+    return start > 0 ? (idx_t)start : 0;
 }
 
 int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
@@ -64,8 +65,8 @@ int device_write(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
 
 dev_t device_install(
     int type, int subtype,
-    void *ptr, char *name, dev_t parent,
-    device_ops_t *ops) {
+    void *ptr, const char *name, dev_t parent,
+    const device_ops_t *ops) {
     device_t *device = get_null_device();
     device->ptr = ptr;
     device->parent = parent;
@@ -75,10 +76,12 @@ dev_t device_install(
 
     if (ops)
         device->ops = *ops;
+    else
+        memset(&device->ops, 0, sizeof(device->ops));
     return device->dev;
 }
 
-void device_init() {
+void device_init(void) {
     for (size_t i = 0; i < DEVICE_NR; i++) {
         device_t *device = &devices[i];
         strcpy((char *)device->name, "null");
@@ -128,7 +131,7 @@ static int do_request(request_t *req) {
             return device_write(req->dev, req->buf, req->count, req->offset, req->flags);
         default:
             panic("req type %d unknown!!!\n", req->type);
-            break;
+            return -EINVAL;
     }
 }
 
@@ -222,6 +225,8 @@ err_t device_request(dev_t dev, void *buf, u8 count, idx_t idx, int flags, u32 t
 }
 
 #ifdef XJOS_KERNEL_SELFTEST
+#include <xjos/wait_test.h>
+
 int device_test_all_idle(void) {
     irqsave_t saved = irqsave();
     for (size_t i = 1; i < DEVICE_NR; i++) {

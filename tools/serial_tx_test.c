@@ -8,8 +8,6 @@
 #include <xjos/interrupt.h>
 #include <xjos/task.h>
 
-extern void serial_init(void);
-
 enum { COM2 = 0x2f8, IER = 1, IIR = 2, LSR = 5, THRE = 0x20, THRI = 2 };
 enum scenario { READY, RECHECK, IRQ, SIGNAL, PARTIAL, PENDING };
 static enum scenario test;
@@ -42,8 +40,8 @@ void set_interrupt_handler(u32 irq, handler_t handler) {
         irq_handler = handler;
 }
 
-dev_t device_install(int type, int subtype, void *ptr, char *name,
-                     dev_t parent, device_ops_t *dev_ops) {
+dev_t device_install(int type, int subtype, void *ptr, const char *name,
+                     dev_t parent, const device_ops_t *dev_ops) {
     if (name[3] == '2') {
         port = ptr;
         ops = *dev_ops;

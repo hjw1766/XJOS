@@ -83,3 +83,13 @@ $(BUILD_DIR)/master.vmdk: $(BUILD_DIR)/master.img
 
 .PHONY: vmdk
 vmdk: $(BUILD_DIR)/master.vmdk
+
+# Optional Linux/i386 host test with deterministic UART timing.
+.PHONY: serial-tx-test
+serial-tx-test: tools/serial_tx_test.c $(BUILD_DIR)/kernel/driver/serial.o \
+                $(BUILD_DIR)/kernel/sync/mutex.o $(BUILD_DIR)/kernel/sync/semaphore.o \
+                $(BUILD_DIR)/kernel/sync/wait.o
+	@$(CC) -m32 -ffreestanding -nostdlib -static -fno-pie -no-pie -fno-stack-protector \
+		-I$(SRC_DIR)/include -D__KERNEL__ $^ -o $(BUILD_DIR)/serial-tx-test
+	@timeout 5 $(BUILD_DIR)/serial-tx-test
+	@echo "PASS [serial-tx-test]: 6 simulated TX scenarios x 100, both IF states"

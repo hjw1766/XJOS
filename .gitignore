@@ -1,7 +1,8 @@
 .vscode/
 build/
 build-irqtest/
-docs/
+docs/*
+/P*-REPORT.md
 src/bochsrc
 *.ini
 bochs/

@@ -8,8 +8,13 @@ test/
 *.py
 !tools/smoke.py
 !tools/fscheck.py
+!tools/qemu_harness.py
+!tools/proccheck.py
+!tools/regression.py
+!tools/test_harness_selftest.py
 note/
 *.sh
 *.json
 *.cache__pycache__/
 .cache/
+__pycache__/

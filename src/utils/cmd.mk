@@ -47,7 +47,15 @@ check: $(IMAGES)
 
 .PHONY: fscheck
 fscheck: $(IMAGES)
-	@python3 tools/fscheck.py
+	@python3 tools/fscheck.py --build $(BUILD_DIR)
+
+.PHONY: proccheck
+proccheck: $(IMAGES)
+	@python3 tools/proccheck.py --build $(BUILD_DIR)
+
+.PHONY: regression
+regression: $(IMAGES)
+	@python3 tools/regression.py --build $(BUILD_DIR)
 
 .PHONY: qemug
 qemug: $(IMAGES) netup

@@ -80,6 +80,12 @@ int wait_test_command(u32 cmd) {
     }
 
     switch (cmd) {
+    case TEST_KEYBOARD_READERS:
+        return keyboard_test_readers();
+    case TEST_COM2_RX:
+    case TEST_COM2_RLOCK:
+    case TEST_COM2_IDLE:
+        return serial_test_status(cmd);
     case TEST_WAIT_CORE:
         return test_core();
     case TEST_WAIT_JOIN:

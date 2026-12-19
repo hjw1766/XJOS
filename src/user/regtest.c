@@ -843,6 +843,10 @@ int main(int argc, char **argv, char **envp) {
     }
 
 #ifdef XJOS_KERNEL_SELFTEST
+    if (strcmp(argv[1], "iowait") == 0) {
+        extern int run_io_wait_tests(void);
+        return run_io_wait_tests();
+    }
     if (strcmp(argv[1], "wait") == 0) {
         extern int run_wait_tests(void);
         return run_wait_tests();

@@ -2,6 +2,7 @@
 #include <xjos/interrupt.h>
 #include <xjos/fifo.h>
 #include <xjos/wait.h>
+#include <xjos/wait_test.h>
 #include <xjos/mutex.h>
 #include <xjos/assert.h>
 #include <drivers/device.h>
@@ -316,3 +317,22 @@ void serial_init() {
              serial_ports[i].name, serial->iobase, serial->irq);
     }
 }
+
+#ifdef XJOS_KERNEL_SELFTEST
+int serial_test_status(u32 cmd) {
+    assert(!get_interrupt_state());
+    serial_t *port = &serials[1];
+    if (!port->present)
+        return -ENODEV;
+    if (cmd == TEST_COM2_RX)
+        return list_len(&port->rx_wait.tasks);
+    if (cmd == TEST_COM2_RLOCK)
+        return list_len(&port->rlock.sem.waiters.tasks);
+    return !port->rlock.holder && !port->wlock.holder &&
+           wait_queue_empty(&port->rlock.sem.waiters) &&
+           wait_queue_empty(&port->wlock.sem.waiters) &&
+           wait_queue_empty(&port->rx_wait) && wait_queue_empty(&port->tx_wait) &&
+           fifo_empty(&port->rx_fifo) && port->ier == (IER_RDI | IER_RLSI) &&
+           inb(port->iobase + COM_INTR_ENABLE) == port->ier;
+}
+#endif

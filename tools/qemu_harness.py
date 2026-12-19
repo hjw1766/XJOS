@@ -486,24 +486,21 @@ class QemuSession:
                 )
         return vga
 
-    def send_line(self, line):
-        self._record("SEND: %s" % line)
-        for ch in line:
-            self._check_alive("send_line")
-            key = char_to_sendkey(ch)
-            self._qmp_cmd(
-                "human-monitor-command",
-                {"command-line": "sendkey %s %d" % (key, self.key_hold_ms)},
-                timeout=5.0,
-            )
-            time.sleep(self.key_delay)
-        self._check_alive("send_line ret")
+    def send_key(self, key):
+        """Send one QEMU key name or chord, including its release."""
+        self._check_alive("sendkey %s" % key)
         self._qmp_cmd(
             "human-monitor-command",
-            {"command-line": "sendkey ret %d" % self.key_hold_ms},
+            {"command-line": "sendkey %s %d" % (key, self.key_hold_ms)},
             timeout=5.0,
         )
         time.sleep(self.key_delay)
+
+    def send_line(self, line):
+        self._record("SEND: %s" % line)
+        for ch in line:
+            self.send_key(char_to_sendkey(ch))
+        self.send_key("ret")
 
     def wait_for_serial_marker(self, marker, offset=0, timeout=20.0, context="wait"):
         deadline = time.monotonic() + timeout

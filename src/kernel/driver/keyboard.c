@@ -3,6 +3,7 @@
 #include <xjos/assert.h>
 #include <xjos/debug.h>
 #include <xjos/wait.h>
+#include <xjos/wait_test.h>
 #include <xjos/fifo.h>
 #include <drivers/device.h>
 #include <xjos/errno.h>
@@ -399,3 +400,9 @@ void keyboard_init() {
         NULL, "keyboard", 0,
         &(device_ops_t){NULL, (int (*)(void *, void *, size_t, idx_t, int))keyboard_wrapper, NULL});
 }
+#ifdef XJOS_KERNEL_SELFTEST
+int keyboard_test_readers(void) {
+    assert(!get_interrupt_state());
+    return list_len(&readers.tasks);
+}
+#endif

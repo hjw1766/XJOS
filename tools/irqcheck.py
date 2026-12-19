@@ -14,6 +14,7 @@ Boots a KERNEL_SELFTEST=1 isolated image with two UNIX-socket serial ports
   8. Blocking serial read on empty FIFO wakes up cleanly when data arrives.
   9. Continuous burst serial output followed by interactive shell command.
  10. Timer, sleep, fork, waitpid regression check under dual-serial load.
+ 11. Interruptible keyboard and serial waits, concurrent writes and Ctrl+C.
 """
 import argparse
 import os
@@ -47,6 +48,45 @@ PROC_CASES = (
     "proc_sleep_wakeup",
     "proc_resource_recycle",
 )
+
+
+def check_io_waits(sess):
+    """Drive the guest one event at a time, after it confirms queue state."""
+    off = len(sess.read_serial_bytes())
+    out = len(sess.read_com2_bytes())
+    sess.send_line("/bin/regtest iowait > /dev/com1")
+    for step, key in (("FIRST", "a"), ("LAST", "shift-b"), ("CR", None),
+                      ("CTRL", "ctrl-c"), ("RESUME", "ret")):
+        sess.wait_for_serial_marker("@@IO:%s@@" % step, offset=off, timeout=8,
+                                    context="I/O wait " + step)
+        if key is None:
+            sess.send_com2("\r")
+        else:
+            sess.send_key(key)
+    sess.wait_for_serial_marker("@@IO:DONE:0@@", offset=off, timeout=8,
+                                context="I/O wait completion")
+
+    # Three writers share a single port. Their order is scheduler-dependent.
+    deadline = time.monotonic() + 5
+    while len(sess.read_com2_bytes()) - out < 3 * 513 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    data = sess.read_com2_bytes()[out:]
+    chunks = [data[i:i + 513] for i in range(0, len(data), 513)]
+    if sorted(chunks) != [ch * 513 for ch in (b"x", b"y", b"z")]:
+        raise AssertionMismatchError("COM2 writers interleaved or lost data (%d bytes)" % len(data))
+
+
+def check_foreground_cancel(sess):
+    off = len(sess.read_serial_bytes())
+    sess.send_line("cat /dev/com2 > /dev/com1")
+    sess.wait_for_serial_marker("execve jump user /bin/cat", offset=off, timeout=8)
+    sess.send_com2("RX_STARTED\n")
+    sess.wait_for_serial_marker("RX_STARTED", offset=off, timeout=8)
+    sess.send_key("ctrl-c")
+    sess.wait_for_serial_marker("task /bin/cat 0x", offset=off, timeout=8,
+                                context="foreground Ctrl+C")
+    sess.send_line("echo CTRL_OK > /dev/com1")
+    sess.wait_for_serial_marker("CTRL_OK", offset=off, timeout=8, context="shell after Ctrl+C")
 
 
 def run_irqcheck(build_dir, timeout, diag_root, verbose):
@@ -266,6 +306,11 @@ def run_irqcheck(build_dir, timeout, diag_root, verbose):
                 if not mb:
                     raise AssertionMismatchError("missing @@KRES before snapshot@@")
                 kres_before = tuple(int(mb.group(i)) for i in range(1, 5))
+
+                check_io_waits(sess)
+                mark("keyboard_serial_waits", "FIFO, signals, RX lock, CR, Ctrl+C, 3 x 513B TX")
+                check_foreground_cancel(sess)
+                mark("foreground_serial_cancel", "Ctrl+C interrupted cat, shell resumed")
 
                 # 11. Controlled blocking cleanup + post-PDE CR3 verification
                 off_eb = len(sess.read_serial_bytes())

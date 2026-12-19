@@ -54,7 +54,7 @@ endif
 KERNEL_SELFTEST ?= 0
 ifeq ($(KERNEL_SELFTEST), 1)
 CFLAGS += -DXJOS_KERNEL_SELFTEST
-WAIT_TEST_OBJ := $(BUILD_DIR)/user/waittest.o
+WAIT_TEST_OBJ := $(BUILD_DIR)/user/waittest.o $(BUILD_DIR)/user/iowaittest.o
 endif
 
 # Assembler options (for kernel)

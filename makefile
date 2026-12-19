@@ -51,6 +51,11 @@ ifeq ($(DEBUG), 1)
 CFLAGS += -DXJOS_DEBUG
 endif
 
+KERNEL_SELFTEST ?= 0
+ifeq ($(KERNEL_SELFTEST), 1)
+CFLAGS += -DXJOS_KERNEL_SELFTEST
+endif
+
 # Assembler options (for kernel)
 ASMFLAGS := -f elf32 -g -F dwarf
 
@@ -177,7 +182,7 @@ $(BUILD_DIR)/lib/libc.o: $(LIB_OBJS)
 	@echo "LD		$<"
 	@$(LD) $(LIB_LDFLAGS) $^ -o $@
 
-.PRECIOUS: $(BUILD_DIR)/user/%.o
+.SECONDARY: $(BUILD_DIR)/user/init.o $(BUILD_DIR)/user/regtest.o
 
 $(BUILD_DIR)/user/%.out: \
 	$(BUILD_DIR)/user/%.o \
@@ -240,5 +245,5 @@ include $(SRC_DIR)/utils/net.mk
 include $(SRC_DIR)/utils/cmd.mk
 
 clean:
-	@echo "CLEAN		$(BUILD_DIR)"
-	@rm -rf $(BUILD_DIR)
+	@echo "CLEAN		$(BUILD_DIR) build-irqtest"
+	@rm -rf $(BUILD_DIR) build-irqtest

@@ -7,19 +7,17 @@ import sys
 import time
 
 
-SUITES = (
-    ("check", "smoke.py"),
-    ("fscheck", "fscheck.py"),
-    ("proccheck", "proccheck.py"),
-)
-
-
 def main():
     ap = argparse.ArgumentParser(description="Run all XJOS regression test suites.")
     ap.add_argument(
         "--build",
         default=os.environ.get("BUILD_DIR", "build"),
         help="directory holding master.img/slave.img (default: build)",
+    )
+    ap.add_argument(
+        "--irq-build",
+        default=os.environ.get("IRQTEST_BUILD_DIR", "build-irqtest"),
+        help="directory holding KERNEL_SELFTEST=1 images for irqcheck (default: build-irqtest)",
     )
     ap.add_argument(
         "--log-dir",
@@ -33,14 +31,21 @@ def main():
     )
     args = ap.parse_args()
 
+    suites = (
+        ("check", "smoke.py", args.build),
+        ("fscheck", "fscheck.py", args.build),
+        ("proccheck", "proccheck.py", args.build),
+        ("irqcheck", "irqcheck.py", args.irq_build),
+    )
+
     tools_dir = os.path.dirname(os.path.abspath(__file__))
     results = []
     total_start = time.monotonic()
     overall_ok = True
 
-    for name, script in SUITES:
+    for name, script, bdir in suites:
         print("=== Running regression suite: %s ===" % name, flush=True)
-        cmd = [sys.executable, os.path.join(tools_dir, script), "--build", args.build]
+        cmd = [sys.executable, os.path.join(tools_dir, script), "--build", bdir]
         if args.log_dir:
             cmd += ["--log-dir", args.log_dir]
         if args.verbose:

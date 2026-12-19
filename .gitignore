@@ -1,5 +1,6 @@
 .vscode/
 build/
+build-irqtest/
 docs/
 src/bochsrc
 *.ini
@@ -12,6 +13,7 @@ test/
 !tools/proccheck.py
 !tools/regression.py
 !tools/test_harness_selftest.py
+!tools/irqcheck.py
 note/
 *.sh
 *.json

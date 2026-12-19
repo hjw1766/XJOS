@@ -462,6 +462,166 @@ static void test_proc_sleep_wakeup(void) {
     report_pass("proc_sleep_wakeup", msg);
 }
 
+
+static int read_serial_line(fd_t fd, char *out, int maxlen) {
+    int pos = 0;
+    while (pos < maxlen - 1) {
+        char ch = 0;
+        int n = read(fd, &ch, 1);
+        if (n <= 0)
+            return n;
+        if (ch == '\n')
+            break;
+        if (ch != '\r')
+            out[pos++] = ch;
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static int write_all_fd(fd_t fd, const char *buf, int len) {
+    int sent = 0;
+    while (sent < len) {
+        int n = write(fd, (char *)(buf + sent), len - sent);
+        if (n <= 0)
+            return n;
+        sent += n;
+    }
+    return sent;
+}
+
+static int run_serial_echo(const char *dev, int count) {
+    fd_t fd = open((char *)dev, O_RDWR, 0);
+    if (fd < 0) {
+        printf("@@SER_ECHO_FAIL:%s:open=%d@@\n", dev, fd);
+        return 1;
+    }
+    printf("@@SER_ECHO_READY:%s@@\n", dev);
+
+    char line[128];
+    char reply[160];
+    for (int i = 0; i < count; i++) {
+        int n = read_serial_line(fd, line, sizeof(line));
+        if (n < 0) {
+            close(fd);
+            printf("@@SER_ECHO_FAIL:%s:read=%d@@\n", dev, n);
+            return 1;
+        }
+        int rlen = sprintf(reply, "ECHO:%s\n", line);
+        if (write_all_fd(fd, reply, rlen) != rlen) {
+            close(fd);
+            printf("@@SER_ECHO_FAIL:%s:write@@\n", dev);
+            return 1;
+        }
+    }
+
+    close(fd);
+    printf("@@SER_ECHO_DONE:%s:%d@@\n", dev, count);
+    return 0;
+}
+
+static int run_serial_block_rx(const char *dev) {
+    fd_t fd = open((char *)dev, O_RDONLY, 0);
+    if (fd < 0) {
+        printf("@@SER_BLOCK_FAIL:%s:open=%d@@\n", dev, fd);
+        return 1;
+    }
+    printf("@@SER_BLOCK_WAIT:%s@@\n", dev);
+
+    char buf[128];
+    int pos = 0;
+    while (pos < (int)sizeof(buf) - 1) {
+        int n = read(fd, buf + pos, (int)sizeof(buf) - 1 - pos);
+        if (n <= 0) {
+            close(fd);
+            printf("@@SER_BLOCK_FAIL:%s:read=%d@@\n", dev, n);
+            return 1;
+        }
+        int done = 0;
+        for (int i = 0; i < n; i++) {
+            if (buf[pos + i] == '\n') {
+                buf[pos + i] = '\0';
+                done = 1;
+                break;
+            }
+        }
+        if (done)
+            break;
+        pos += n;
+    }
+    buf[sizeof(buf) - 1] = '\0';
+    close(fd);
+    printf("@@SER_BLOCK_GOT:%s:%s@@\n", dev, buf);
+    return 0;
+}
+
+static int run_serial_iso(void) {
+    fd_t fd1 = open("/dev/com1", O_RDWR, 0);
+    fd_t fd2 = open("/dev/com2", O_RDWR, 0);
+    if (fd1 < 0 || fd2 < 0) {
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        printf("@@SER_ISO_FAIL:open=%d,%d@@\n", fd1, fd2);
+        return 1;
+    }
+    printf("@@SER_ISO_READY@@\n");
+
+    char line2[128];
+    char line1[128];
+    int n2 = read_serial_line(fd2, line2, sizeof(line2));
+    int n1 = read_serial_line(fd1, line1, sizeof(line1));
+    if (n2 < 0 || n1 < 0) {
+        close(fd1);
+        close(fd2);
+        printf("@@SER_ISO_FAIL:read=%d,%d@@\n", n1, n2);
+        return 1;
+    }
+
+    char out1[160];
+    char out2[160];
+    int l1 = sprintf(out1, "FROM_COM1:%s\n", line1);
+    int l2 = sprintf(out2, "FROM_COM2:%s\n", line2);
+    int w2 = write_all_fd(fd2, out2, l2);
+    int w1 = write_all_fd(fd1, out1, l1);
+
+    close(fd1);
+    close(fd2);
+    if (w1 != l1 || w2 != l2) {
+        printf("@@SER_ISO_FAIL:write=%d,%d@@\n", w1, w2);
+        return 1;
+    }
+    printf("@@SER_ISO_GOT:c1=%s:c2=%s@@\n", line1, line2);
+    return 0;
+}
+
+static int run_serial_burst(const char *dev, int total_bytes) {
+    fd_t fd = open((char *)dev, O_WRONLY, 0);
+    if (fd < 0) {
+        printf("@@SER_BURST_FAIL:%s:open=%d@@\n", dev, fd);
+        return 1;
+    }
+    char chunk[65];
+    int sent = 0;
+    int seq = 0;
+    while (sent < total_bytes) {
+        int len = sprintf(chunk, "B%03d_0123456789abcdef0123456789abcdef0123456789abcdef01234\n", seq++);
+        if (total_bytes - sent < len) {
+            len = total_bytes - sent;
+            chunk[len - 1] = '\n';
+        }
+        int w = write_all_fd(fd, chunk, len);
+        if (w != len) {
+            close(fd);
+            printf("@@SER_BURST_FAIL:%s:write=%d@@\n", dev, w);
+            return 1;
+        }
+        sent += w;
+    }
+    close(fd);
+    printf("@@SER_BURST_DONE:%s:%d@@\n", dev, sent);
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     char **use_envp = envp ? envp : default_envp;
 
@@ -498,6 +658,35 @@ int main(int argc, char **argv, char **envp) {
         test_proc_sleep_wakeup();
         printf("@@SUITE_SUMMARY:proc:%d:%d@@\n", passed_cnt, failed_cnt);
         return failed_cnt ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "irq") == 0) {
+        int rc = (int)test();
+        if (rc == 0) {
+            report_pass("kernel_irq_selftest", "rc=0");
+        } else {
+            char msg[64];
+            sprintf(msg, "rc=%d", rc);
+            report_fail("kernel_irq_selftest", msg);
+        }
+        printf("@@SUITE_SUMMARY:irq:%d:%d@@\n", passed_cnt, failed_cnt);
+        return failed_cnt ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "serial_echo") == 0 && argc >= 4) {
+        return run_serial_echo(argv[2], atoi(argv[3]));
+    }
+
+    if (strcmp(argv[1], "serial_block_rx") == 0 && argc >= 3) {
+        return run_serial_block_rx(argv[2]);
+    }
+
+    if (strcmp(argv[1], "serial_iso") == 0) {
+        return run_serial_iso();
+    }
+
+    if (strcmp(argv[1], "serial_burst") == 0 && argc >= 4) {
+        return run_serial_burst(argv[2], atoi(argv[3]));
     }
 
     printf("regtest: unknown suite %s\n", argv[1]);

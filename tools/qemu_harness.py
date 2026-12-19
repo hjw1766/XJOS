@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -170,6 +171,82 @@ class ImageWorkspace:
         return False
 
 
+
+class _SerialUnixChannel:
+    """Bidirectional QEMU UNIX-socket serial channel that mirrors RX to a log file."""
+
+    def __init__(self, sock_path, log_path):
+        self.sock_path = sock_path
+        self.log_path = log_path
+        self._sock = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._send_lock = threading.Lock()
+        # Ensure log file exists immediately.
+        with open(self.log_path, "wb"):
+            pass
+
+    def connect(self, deadline, check_alive_fn):
+        while time.monotonic() < deadline:
+            check_alive_fn("serial socket wait")
+            if os.path.exists(self.sock_path):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock.connect(self.sock_path)
+                    sock.settimeout(0.1)
+                    self._sock = sock
+                    self._thread = threading.Thread(
+                        target=self._reader_loop, daemon=True
+                    )
+                    self._thread.start()
+                    return
+                except OSError:
+                    sock.close()
+            time.sleep(0.01)
+        check_alive_fn("serial connect timeout")
+        raise BootTimeoutError("timed out waiting for serial socket %s" % self.sock_path)
+
+    def _reader_loop(self):
+        try:
+            with open(self.log_path, "ab", buffering=0) as fp:
+                while not self._stop.is_set():
+                    try:
+                        chunk = self._sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+        except OSError:
+            pass
+
+    def send(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        if self._sock is None:
+            raise TestHarnessError("serial socket %s is not connected" % self.sock_path)
+        with self._send_lock:
+            self._sock.sendall(data)
+
+    def close(self):
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+
 class QemuSession:
     """Manages one headless QEMU boot against an isolated ImageWorkspace."""
 
@@ -181,6 +258,8 @@ class QemuSession:
         key_delay=0.03,
         key_hold_ms=10,
         verbose=False,
+        com1_duplex=False,
+        enable_com2=False,
     ):
         self.workspace = workspace
         self.name = name
@@ -188,10 +267,17 @@ class QemuSession:
         self.key_delay = key_delay
         self.key_hold_ms = key_hold_ms
         self.verbose = verbose
+        self.com1_duplex = com1_duplex
+        self.enable_com2 = enable_com2
 
         self.session_dir = tempfile.mkdtemp(prefix="xjos-sess-%s-" % name)
         self.serial_path = os.path.join(self.session_dir, "serial.log")
+        self.com1_sock_path = os.path.join(self.session_dir, "com1.sock")
+        self.com2_path = os.path.join(self.session_dir, "com2.log")
+        self.com2_sock_path = os.path.join(self.session_dir, "com2.sock")
         self.qmp_path = os.path.join(self.session_dir, "qmp.sock")
+        self._com1_chan = None
+        self._com2_chan = None
         self.stderr_path = os.path.join(self.session_dir, "qemu_stderr.log")
         self.vga_bin_path = os.path.join(self.session_dir, "vga.bin")
 
@@ -214,9 +300,15 @@ class QemuSession:
             "-drive", "file=%s,if=ide,index=0,media=disk,format=raw" % self.workspace.master,
             "-drive", "file=%s,if=ide,index=1,media=disk,format=raw" % self.workspace.slave,
             "-boot", "c",
-            "-serial", "file:%s" % self.serial_path,
+            "-serial", (
+                "unix:%s,server,nowait" % self.com1_sock_path
+                if self.com1_duplex
+                else "file:%s" % self.serial_path
+            ),
             "-qmp", "unix:%s,server,nowait" % self.qmp_path,
         ]
+        if self.enable_com2:
+            cmd.extend(["-serial", "unix:%s,server,nowait" % self.com2_sock_path])
         cmd.extend(self.extra_qemu_args)
         return cmd
 
@@ -239,6 +331,44 @@ class QemuSession:
         if offset > 0:
             data = data[offset:]
         return data.decode("utf-8", "replace")
+
+    def read_com2_bytes(self):
+        try:
+            with open(self.com2_path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return b""
+
+    def read_com2_text(self, offset=0):
+        data = self.read_com2_bytes()
+        if offset > 0:
+            data = data[offset:]
+        return data.decode("utf-8", "replace")
+
+    def send_com1(self, data):
+        if self._com1_chan is None:
+            raise TestHarnessError("COM1 duplex channel is not enabled")
+        self._com1_chan.send(data)
+
+    def send_com2(self, data):
+        if self._com2_chan is None:
+            raise TestHarnessError("COM2 channel is not enabled")
+        self._com2_chan.send(data)
+
+    def wait_for_com2_marker(self, marker, offset=0, timeout=15.0, context="com2_wait"):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._check_alive(context)
+            self._check_serial_fatal(self.read_serial_text(), context)
+            text = self.read_com2_text(offset=offset)
+            if marker in text:
+                return text
+            time.sleep(0.05)
+        self._check_alive(context)
+        raise StepTimeoutError(
+            "timed out after %.1fs waiting for COM2 marker %r (%s)"
+            % (timeout, marker, context)
+        )
 
     def read_stderr_text(self):
         try:
@@ -416,6 +546,13 @@ class QemuSession:
     ):
         self.start()
         deadline = self.started_at + timeout
+
+        if self.com1_duplex:
+            self._com1_chan = _SerialUnixChannel(self.com1_sock_path, self.serial_path)
+            self._com1_chan.connect(deadline, self._check_alive)
+        if self.enable_com2:
+            self._com2_chan = _SerialUnixChannel(self.com2_sock_path, self.com2_path)
+            self._com2_chan.connect(deadline, self._check_alive)
 
         self._qmp_connect(deadline)
         self._record("QMP connected")
@@ -629,6 +766,8 @@ class QemuSession:
 
         if os.path.exists(self.serial_path):
             shutil.copyfile(self.serial_path, os.path.join(out_dir, "serial.log"))
+        if os.path.exists(self.com2_path):
+            shutil.copyfile(self.com2_path, os.path.join(out_dir, "com2.log"))
         if os.path.exists(self.stderr_path):
             shutil.copyfile(self.stderr_path, os.path.join(out_dir, "qemu_stderr.log"))
 
@@ -667,6 +806,12 @@ class QemuSession:
         try:
             self.shutdown_clean()
         finally:
+            if self._com1_chan is not None:
+                self._com1_chan.close()
+                self._com1_chan = None
+            if self._com2_chan is not None:
+                self._com2_chan.close()
+                self._com2_chan = None
             if self._qmp_fp is not None:
                 try:
                     self._qmp_fp.close()

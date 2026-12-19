@@ -53,9 +53,17 @@ fscheck: $(IMAGES)
 proccheck: $(IMAGES)
 	@python3 tools/proccheck.py --build $(BUILD_DIR)
 
+IRQTEST_BUILD_DIR ?= build-irqtest
+
+.PHONY: irqcheck
+irqcheck:
+	@$(MAKE) --no-print-directory BUILD_DIR=$(IRQTEST_BUILD_DIR) KERNEL_SELFTEST=1 image
+	@python3 tools/irqcheck.py --build $(IRQTEST_BUILD_DIR)
+
 .PHONY: regression
 regression: $(IMAGES)
-	@python3 tools/regression.py --build $(BUILD_DIR)
+	@$(MAKE) --no-print-directory BUILD_DIR=$(IRQTEST_BUILD_DIR) KERNEL_SELFTEST=1 image
+	@python3 tools/regression.py --build $(BUILD_DIR) --irq-build $(IRQTEST_BUILD_DIR)
 
 .PHONY: qemug
 qemug: $(IMAGES) netup

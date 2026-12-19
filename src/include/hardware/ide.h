@@ -75,5 +75,6 @@ typedef struct ide_ctrl_t {
 
 int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags);
 int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags);
+void ide_init(void);
 
 #endif /* IDE_H_ */

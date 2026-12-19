@@ -170,7 +170,7 @@ bool ide_legacy_compat_mode(pci_device_t *device);
 bool ide_bus_master_capable(pci_device_t *device);
 bool ide_find_bus_master_base(pci_device_t *device, u16 *bmbase);
 void ide_handler(int vector);
-void ide_delay();
+void ide_delay(void);
 void ide_error(ide_ctrl_t *ctrl);
 err_t ide_busy_wait(ide_ctrl_t *ctrl, u8 mask, int timeout_ms);
 err_t ide_reset_controller(ide_ctrl_t *ctrl);
@@ -184,7 +184,7 @@ int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags);
 int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags);
 int ide_pio_part_ioctl(void *dev, int cmd, void *args, int flags);
 int ide_pio_part_read(void *dev, void *buf, size_t count, idx_t lba, int flags);
-int ide_pio_part_wrtie(void *dev, void *buf, size_t count, idx_t lba, int flags);
+int ide_pio_part_write(void *dev, void *buf, size_t count, idx_t lba, int flags);
 bool ide_dma_drive_capable(ide_disk_t *disk);
 err_t ide_setup_dma(ide_ctrl_t *ctrl, int cmd, char *buf, u32 len);
 void ide_start_dma(ide_ctrl_t *ctrl);
@@ -197,8 +197,7 @@ int ide_interface_type(ide_disk_t *disk);
 void ide_fixstrings(char *buf, u32 len);
 err_t ide_identify(ide_disk_t *disk, u16 *buf);
 void ide_part_init(ide_disk_t *disk, u16 *buf);
-void ide_ctrl_init();
-void ide_install();
-void ide_init();
+void ide_ctrl_init(void);
+void ide_install(void);
 
 #endif /* XJOS_IDE_INTERNAL_H */

@@ -65,7 +65,7 @@ void ide_handler(int vector) {
     completion_complete(&icomp->comp, payload);
 }
 
-void ide_delay() {
+void ide_delay(void) {
     irqsave_t saved = irqsave();
     task_sleep(1);
     irqrestore(saved);
@@ -325,7 +325,7 @@ void ide_part_init(ide_disk_t *disk, u16 *buf) {
     }
 }
 
-void ide_ctrl_init() {
+void ide_ctrl_init(void) {
     int iotype = IDE_TYPE_PIO;
     u16 bmbase = 0;
 
@@ -402,42 +402,54 @@ void ide_ctrl_init() {
     free_kpage((u32)buf, 1);
 }
 
-void ide_install() {
+static const device_ops_t ide_pio_ops = {
+    .ioctl = ide_pio_ioctl,
+    .read = ide_pio_read,
+    .write = ide_pio_write,
+};
+
+static const device_ops_t ide_udma_ops = {
+    .ioctl = ide_pio_ioctl,
+    .read = ide_udma_read,
+    .write = ide_udma_write,
+};
+
+static const device_ops_t ide_part_ops = {
+    .ioctl = ide_pio_part_ioctl,
+    .read = ide_pio_part_read,
+    .write = ide_pio_part_write,
+};
+
+void ide_install(void) {
     for (size_t cidx = 0; cidx < IDE_CTRL_NR; cidx++) {
         ide_ctrl_t *ctrl = &controllers[cidx];
         for (size_t didx = 0; didx < IDE_DISK_NR; didx++) {
             ide_disk_t *disk = &ctrl->disks[didx];
-            int (*read)(void *, void *, size_t, idx_t, int) = ide_pio_read;
-            int (*write)(void *, void *, size_t, idx_t, int) = ide_pio_write;
 
             if (!disk->total_lba)
                 continue;
-            if (disk->dma) {
-                read = ide_udma_read;
-                write = ide_udma_write;
-            }
+            const device_ops_t *disk_ops = disk->dma ? &ide_udma_ops : &ide_pio_ops;
             if (disk->interface == IDE_INTERFACE_ATA) {
                 dev_t dev = device_install(
                     DEV_BLOCK, DEV_IDE_DISK,
                     disk, disk->name, 0,
-                    &(device_ops_t){
-                        ide_pio_ioctl, read, write});
+                    disk_ops);
 
                 for (size_t i = 0; i < IDE_PART_NR; i++) {
                     ide_part_t *part = &disk->parts[i];
                     if (!part->count)
                         continue;
-                    device_install(DEV_BLOCK, DEV_IDE_PART,
+                    device_install(
+                        DEV_BLOCK, DEV_IDE_PART,
                         part, part->name, dev,
-                        &(device_ops_t){
-                            ide_pio_part_ioctl, ide_pio_part_read, ide_pio_part_wrtie});
+                        &ide_part_ops);
                 }
             }
         }
     }
 }
 
-void ide_init() {
+void ide_init(void) {
     LOGK("ide init...\n");
 
     set_interrupt_handler(IRQ_HARDDISK, ide_handler);
@@ -452,6 +464,8 @@ void ide_init() {
 }
 
 #ifdef XJOS_KERNEL_SELFTEST
+#include <xjos/wait_test.h>
+
 int ide_test_all_idle(void) {
     irqsave_t saved = irqsave();
     for (size_t i = 0; i < IDE_CTRL_NR; i++) {

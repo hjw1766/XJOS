@@ -18,10 +18,9 @@ int ide_pio_ioctl(void *dev, int cmd, void *args, int flags) {
         case DEV_CMD_SECTOR_START:
             return 0;
         case DEV_CMD_SECTOR_SIZE:
-            return disk->total_lba;
+            return (int)disk->total_lba;
         default:
-            panic("device command %d can't recognized\n", cmd);
-            break;
+            return -EINVAL;
     }
 }
 
@@ -193,12 +192,11 @@ int ide_pio_part_ioctl(void *dev, int cmd, void *args, int flags) {
     ide_part_t *part = dev;
     switch (cmd) {
         case DEV_CMD_SECTOR_START:
-            return part->start;
+            return (int)part->start;
         case DEV_CMD_SECTOR_SIZE:
-            return part->count;
+            return (int)part->count;
         default:
-            panic("device command %d can't recognized\n", cmd);
-            break;
+            return -EINVAL;
     }
 }
 
@@ -207,7 +205,7 @@ int ide_pio_part_read(void *dev, void *buf, size_t count, idx_t lba, int flags) 
     return ide_pio_read(part->disk, buf, count, lba, flags);
 }
 
-int ide_pio_part_wrtie(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+int ide_pio_part_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
     ide_part_t *part = dev;
     return ide_pio_write(part->disk, buf, count, lba, flags);
 }

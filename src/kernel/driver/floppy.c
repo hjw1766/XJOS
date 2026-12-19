@@ -147,7 +147,7 @@ static void fd_handler(int vector) {
 }
 
 // 获得软盘驱动器类型
-static u8 fd_type() {
+static u8 fd_type(void) {
     u8 type = cmos_read(0x10);
     return (type >> 4) & 0xf; // 高四位表示主软驱
 }
@@ -168,7 +168,7 @@ static err_t fd_outb(u8 byte) {
     }
 }
 
-static err_t fd_inb() {
+static err_t fd_inb(void) {
     u32 expire = (u32)timer_expire_jiffies(FDC_INB_TIMEOUT);
     while (true) {
         for (int i = 0; i < FDC_POLL_SPINS; i++) {
@@ -540,8 +540,7 @@ static int fd_ioctl(void *dev, int cmd, void *args, int flags) {
     case DEV_CMD_SECTOR_SIZE:
         return (int)fd->tracks * fd->heads * fd->sectors;
     default:
-        panic("device command %d can't recognize!!!", cmd);
-        break;
+        return -EINVAL;
     }
 }
 
@@ -556,7 +555,13 @@ static err_t fd_setup(floppy_t *fd) {
     return EOK;
 }
 
-void floppy_init() {
+static const device_ops_t floppy_ops = {
+    .ioctl = fd_ioctl,
+    .read = fd_read,
+    .write = fd_write,
+};
+
+void floppy_init(void) {
     LOGK("floppy disk init...\n");
 
     floppy_t *fd = &floppy;
@@ -600,8 +605,5 @@ void floppy_init() {
 
     device_install(
         DEV_BLOCK, DEV_FLOPPY, fd, fd->name, 0,
-        // floppy uses its own narrower signatures; keep the call ABI it had
-        // before the ops struct existed
-        &(device_ops_t){
-            fd_ioctl, fd_read, fd_write});
+        &floppy_ops);
 }

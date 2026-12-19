@@ -1,7 +1,6 @@
 #ifndef XJOS_DEVICE_H
 #define XJOS_DEVICE_H
 
-
 #include <xjos/types.h>
 #include <xjos/list.h>
 
@@ -20,11 +19,11 @@ enum device_subtype_t {
     DEV_CONSOLE = 1,    // console
     DEV_KEYBOARD,       // keyboard
     DEV_SERIAL,         // serial port
-    DEV_TTY,            // tty   
+    DEV_TTY,            // tty
     DEV_SB16,           // sound blaster 16
     DEV_IDE_DISK,       // IDE disk
-    DEV_IDE_PART,        // IDE disk part
-    DEV_RAMDISK,      // ramdisk
+    DEV_IDE_PART,       // IDE disk part
+    DEV_RAMDISK,        // ramdisk
     DEV_FLOPPY,         // floppy disk
 };
 
@@ -55,26 +54,25 @@ typedef struct request_t {
     u32 count;
     int flags;
     u8 *buf;
-    struct task_t *task;        // req process
-    list_node_t node;          // list node
-}request_t;
+    struct task_t *task;        // waiting task while queued, NULL once active
+    list_node_t node;           // elevator-sorted request_list node
+} request_t;
 
 typedef struct device_t {
     char name[NAMELEN];
     int type;
     int subtype;
-    dev_t dev;          // device number
-    dev_t parent;       // parent device number
-    void *ptr;          // pointer to device
-    list_t request_list;    // block dev req list
-    bool direct;          // block dev direct up/down
+    dev_t dev;                  // device number
+    dev_t parent;               // parent device number
+    void *ptr;                  // pointer to device
+    list_t request_list;        // block dev elevator-sorted req list
+    list_t wait_list;           // tasks blocked waiting for request handoff
+    request_t *active_req;      // request currently owning execution on device
+    bool direct;                // block dev direct up/down
 
     // driver entry points, all optional
     device_ops_t ops;
-}device_t;
-
-
-
+} device_t;
 
 // install
 dev_t device_install(

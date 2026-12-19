@@ -206,6 +206,9 @@ void interrupt_init() {
 }
 
 
+#define EFLAGS_IF (1u << 9)
+
+
 irqsave_t irqsave(void) {
     return interrupt_disable();
 }
@@ -216,36 +219,37 @@ void irqrestore(irqsave_t state) {
 }
 
 
-bool interrupt_disable() {
+bool interrupt_disable(void) {
+    u32 eflags;
     asm volatile(
-        "pushfl\n"
-        "cli\n"                 // clear IF flag
-        "popl %eax\n"
-        "shrl $9, %eax\n"
-        "andl $1, %eax\n"       // get IF flag
+        "pushfl\n\t"
+        "cli\n\t"
+        "popl %0"
+        : "=r"(eflags)
+        :
+        : "memory"
     );
+    return (eflags & EFLAGS_IF) != 0;
 }
 
 
-bool get_interrupt_state() {
+bool get_interrupt_state(void) {
+    u32 eflags;
     asm volatile(
-        "pushfl\n"
-        "popl %eax\n"
-        "shrl $9, %eax\n"
-        "andl $1, %eax\n"
+        "pushfl\n\t"
+        "popl %0"
+        : "=r"(eflags)
+        :
+        : "memory"
     );
+    return (eflags & EFLAGS_IF) != 0;
 }
 
 
-/*
-    Atomic operation
-    bool state = get_interrupt_state();
-    // do something
-    set_interrupt_state(state);
-*/
 void set_interrupt_state(bool state) {
-    if (state)
-        asm volatile("sti");
-    else
-        asm volatile("cli");
+    if (state) {
+        asm volatile("sti" : : : "memory");
+    } else {
+        asm volatile("cli" : : : "memory");
+    }
 }

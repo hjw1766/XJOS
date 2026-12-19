@@ -86,8 +86,8 @@ typedef bool irqsave_t;
 irqsave_t irqsave(void);                    // disable IRQs, return prior state
 void irqrestore(irqsave_t state);           // restore the state saved by irqsave()
 
-bool interrupt_disable();                   // clear IF flag
-bool get_interrupt_state();                 // get IF flag
+bool interrupt_disable(void);               // clear IF flag and return prior state
+bool get_interrupt_state(void);             // read current IF flag
 void set_interrupt_state(bool state);       // set IF flag
 
 #endif /* XJOS_INTERRUPT_H */

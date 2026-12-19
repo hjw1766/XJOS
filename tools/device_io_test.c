@@ -221,9 +221,15 @@ enum ide_fault_mode {
     IDE_F_TIMEOUT_SEC2,
     IDE_F_ERR_SEC1,
     IDE_F_DUP_IRQ,
-    IDE_F_DMA_SPURIOUS_THEN_OK,
+    IDE_F_DMA_SPURIOUS_BSY_OK,
+    IDE_F_DMA_SPURIOUS_DRDY_OK,
+    IDE_F_DMA_SPURIOUS_NOACT_OK,
+    IDE_F_DMA_SPURIOUS_DRDY_TIMEOUT,
+    IDE_F_DMA_TRUNCATED_ACT,
+    IDE_F_DMA_DUP_IRQ,
     IDE_F_DMA_BM_ERR,
     IDE_F_DMA_ATA_ERR,
+    IDE_F_DMA_ATA_ERR_NO_BMINT,
     IDE_F_DMA_TIMEOUT,
 };
 static enum ide_fault_mode ide_fault = IDE_F_DELAYED_IRQ;
@@ -566,15 +572,52 @@ static void ide_block_hook(task_t *task, list_t *blist, int timeout_ms) {
         return;
     }
     if (ide_fault == IDE_F_DMA_TIMEOUT) { task_unblock(task, -ETIME); return; }
-    if (ide_fault == IDE_F_DMA_SPURIOUS_THEN_OK) {
+    if (ide_fault == IDE_F_DMA_SPURIOUS_BSY_OK) {
+        // BSY + ACT, no BM_SR_INT, no BM_SR_ERR -> must keep waiting!
         fire_ide_irq(IDE_SR_BSY, BM_SR_ACT);
-        CHECK(task->state == TASK_BLOCKED);
+        CHECK(task->state == TASK_BLOCKED && completion_armed(&completions[0].comp));
         ide_exec_dma_data();
         fire_ide_irq(IDE_SR_DRDY, BM_SR_INT);
         return;
     }
+    if (ide_fault == IDE_F_DMA_SPURIOUS_DRDY_OK) {
+        // DRDY + ACT, no BM_SR_INT, no BM_SR_ERR -> must keep waiting!
+        fire_ide_irq(IDE_SR_DRDY, BM_SR_ACT);
+        CHECK(task->state == TASK_BLOCKED && completion_armed(&completions[0].comp));
+        ide_exec_dma_data();
+        fire_ide_irq(IDE_SR_DRDY, BM_SR_INT);
+        return;
+    }
+    if (ide_fault == IDE_F_DMA_SPURIOUS_NOACT_OK) {
+        // DRDY + !ACT, no BM_SR_INT, no BM_SR_ERR -> still no completion evidence!
+        fire_ide_irq(IDE_SR_DRDY, 0);
+        CHECK(task->state == TASK_BLOCKED && completion_armed(&completions[0].comp));
+        ide_exec_dma_data();
+        fire_ide_irq(IDE_SR_DRDY, BM_SR_INT);
+        return;
+    }
+    if (ide_fault == IDE_F_DMA_SPURIOUS_DRDY_TIMEOUT) {
+        // Spurious DRDY + ACT IRQ followed by no real completion -> must time out!
+        fire_ide_irq(IDE_SR_DRDY, BM_SR_ACT);
+        CHECK(task->state == TASK_BLOCKED && completion_armed(&completions[0].comp));
+        task_unblock(task, -ETIME);
+        return;
+    }
+    if (ide_fault == IDE_F_DMA_TRUNCATED_ACT) {
+        // BM_SR_INT set while BM_SR_ACT still set (short/incomplete PRD) -> must return -EIO!
+        fire_ide_irq(IDE_SR_DRDY, BM_SR_INT | BM_SR_ACT);
+        return;
+    }
+    if (ide_fault == IDE_F_DMA_DUP_IRQ) {
+        ide_exec_dma_data();
+        fire_ide_irq(IDE_SR_DRDY, BM_SR_INT);
+        // Duplicate IRQ with bogus ERR bit must be ignored
+        fire_ide_irq(IDE_SR_ERR, BM_SR_INT);
+        return;
+    }
     if (ide_fault == IDE_F_DMA_BM_ERR) { fire_ide_irq(IDE_SR_DRDY, BM_SR_INT | BM_SR_ERR); return; }
     if (ide_fault == IDE_F_DMA_ATA_ERR) { ide_err_reg = IDE_ER_ABRT; fire_ide_irq(IDE_SR_DRDY | IDE_SR_ERR, BM_SR_INT); return; }
+    if (ide_fault == IDE_F_DMA_ATA_ERR_NO_BMINT) { ide_err_reg = IDE_ER_UNC; fire_ide_irq(IDE_SR_DRDY | IDE_SR_ERR, BM_SR_ACT); return; }
     ide_exec_dma_data();
     fire_ide_irq(IDE_SR_DRDY, BM_SR_INT);
 }
@@ -639,21 +682,32 @@ static void test_ide_suite(void) {
     ide_fault = IDE_F_DELAYED_IRQ;
     CHECK(ide_pio_read(disk, buf, 4, 2, 0) == EOK);
 
-    enum ide_fault_mode dma_ok[] = { IDE_F_EARLY_IRQ, IDE_F_DELAYED_IRQ, IDE_F_DMA_SPURIOUS_THEN_OK };
-    for (int m = 0; m < 3; m++) {
+    // DMA READ & WRITE across early IRQ, delayed IRQ, dup IRQ, and all 3 spurious IRQ patterns
+    enum ide_fault_mode dma_ok[] = {
+        IDE_F_EARLY_IRQ,
+        IDE_F_DELAYED_IRQ,
+        IDE_F_DMA_DUP_IRQ,
+        IDE_F_DMA_SPURIOUS_BSY_OK,
+        IDE_F_DMA_SPURIOUS_DRDY_OK,
+        IDE_F_DMA_SPURIOUS_NOACT_OK,
+    };
+    for (int m = 0; m < 6; m++) {
         if_enabled = (m & 1) != 0;
         ide_fault = dma_ok[m];
         memset(buf, 0, 2 * SECTOR_SIZE);
         CHECK(ide_udma_read(disk, buf, 2, 4, 0) == EOK);
         CHECK(memcmp(buf, &ide_disk_mem[4 * SECTOR_SIZE], 2 * SECTOR_SIZE) == 0);
-        CHECK(!(ide_bm_cmd & BM_CR_START) && !completions[0].dma && if_enabled == ((m & 1) != 0));
+        CHECK(!(ide_bm_cmd & BM_CR_START) && !completions[0].dma && !completion_armed(&completions[0].comp));
+        CHECK(if_enabled == ((m & 1) != 0));
+
+        for (int i = 0; i < 2 * SECTOR_SIZE; i++) wbuf[i] = (u8)((i * 13 + m * 17 + 7) & 0xFF);
+        CHECK(ide_udma_write(disk, wbuf, 2, 10, 0) == EOK);
+        CHECK(memcmp(&ide_disk_mem[10 * SECTOR_SIZE], wbuf, 2 * SECTOR_SIZE) == 0);
+        CHECK(!(ide_bm_cmd & BM_CR_START) && !completions[0].dma && !completion_armed(&completions[0].comp));
+        CHECK(if_enabled == ((m & 1) != 0));
     }
 
-    for (int i = 0; i < 2 * SECTOR_SIZE; i++) wbuf[i] = (u8)((i * 13 + 7) & 0xFF);
-    ide_fault = IDE_F_DELAYED_IRQ;
-    CHECK(ide_udma_write(disk, wbuf, 2, 10, 0) == EOK);
-    CHECK(memcmp(&ide_disk_mem[10 * SECTOR_SIZE], wbuf, 2 * SECTOR_SIZE) == 0);
-
+    // Timeout -> stop DMA + reset controller + late IRQ ignored
     int stops = ide_dma_stop_count;
     resets = ide_srst_count;
     ide_fault = IDE_F_DMA_TIMEOUT;
@@ -662,9 +716,37 @@ static void test_ide_suite(void) {
     fire_ide_irq(IDE_SR_DRDY, BM_SR_INT);
     CHECK(!completion_done(&completions[0].comp));
 
+    // After timeout+reset: next READ and WRITE receive spurious DRDY+ACT / BSY+ACT IRQs!
+    // Must reject the spurious IRQs, wait for true completion, and verify all 1024 bytes!
+    ide_fault = IDE_F_DMA_SPURIOUS_DRDY_OK;
+    memset(buf, 0, 2 * SECTOR_SIZE);
+    CHECK(ide_udma_read(disk, buf, 2, 4, 0) == EOK);
+    CHECK(memcmp(buf, &ide_disk_mem[4 * SECTOR_SIZE], 2 * SECTOR_SIZE) == 0);
+    CHECK(!(ide_bm_cmd & BM_CR_START) && !completions[0].dma);
+
+    memset(wbuf, 0x77, 2 * SECTOR_SIZE);
+    CHECK(ide_udma_write(disk, wbuf, 2, 10, 0) == EOK);
+    CHECK(memcmp(&ide_disk_mem[10 * SECTOR_SIZE], wbuf, 2 * SECTOR_SIZE) == 0);
+    CHECK(!(ide_bm_cmd & BM_CR_START) && !completions[0].dma);
+
+    // Spurious DRDY+ACT IRQ followed by timeout -> must NOT return EOK; must stop DMA & reset!
+    stops = ide_dma_stop_count;
+    resets = ide_srst_count;
+    ide_fault = IDE_F_DMA_SPURIOUS_DRDY_TIMEOUT;
+    memset(buf, 0, 2 * SECTOR_SIZE);
+    CHECK(ide_udma_read(disk, buf, 2, 4, 0) == -ETIME);
+    CHECK(ide_dma_stop_count == stops + 1 && !(ide_bm_cmd & BM_CR_START) && ide_srst_count == resets + 1);
+
+    // Truncated/short DMA (BM_SR_INT with BM_SR_ACT still set) -> must return -EIO!
+    ide_fault = IDE_F_DMA_TRUNCATED_ACT;
+    CHECK(ide_udma_read(disk, buf, 2, 4, 0) == -EIO && !(ide_bm_cmd & BM_CR_START));
+
+    // Real BM_SR_ERR, ATA ERR (with BM_SR_INT), and ATA ERR (even without BM_SR_INT!) -> never swallowed!
     ide_fault = IDE_F_DMA_BM_ERR;
     CHECK(ide_udma_read(disk, buf, 2, 4, 0) == -EIO && !(ide_bm_cmd & BM_CR_START));
     ide_fault = IDE_F_DMA_ATA_ERR;
+    CHECK(ide_udma_read(disk, buf, 2, 4, 0) == -EIO && !(ide_bm_cmd & BM_CR_START));
+    ide_fault = IDE_F_DMA_ATA_ERR_NO_BMINT;
     CHECK(ide_udma_read(disk, buf, 2, 4, 0) == -EIO && !(ide_bm_cmd & BM_CR_START));
     CHECK(ide_udma_read(disk, buf + 3584, 2, 4, 0) == -EINVAL);
 

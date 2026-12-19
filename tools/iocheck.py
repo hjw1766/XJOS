@@ -20,6 +20,8 @@ IO_CASES = (
     "disk_multisector_verify",
     "disk_concurrent_files",
     "disk_concurrent_same",
+    "disk_concurrent_extend",
+    "disk_l1_l2_indirect",
     "disk_cache_pressure",
     "io_queues_idle",
 )
@@ -65,7 +67,7 @@ def run_main_boot(ws, args, root):
                     raise AssertionMismatchError("post-warmup resource drift: %s -> %s" % (warm, after))
 
             session.run_regtest_suite("io_persist_write", PERSIST_WRITE_CASES, timeout=args.timeout)
-            print("  [PASS] io_persist_write (8KB synced before reboot)", flush=True)
+            print("  [PASS] io_persist_write (seq8KB + ext16KB + L2 synced before reboot)", flush=True)
             session.check_vga_clean(context="iocheck boot1 final check")
         except TestHarnessError as exc:
             diag = session.preserve_diagnostics(root, "iocheck-main", str(exc))

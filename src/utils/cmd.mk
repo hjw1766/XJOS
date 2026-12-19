@@ -128,3 +128,16 @@ buffer-cache-test: tools/buffer_cache_test.c \
 		-I$(SRC_DIR)/include -D__KERNEL__ $^ -o $(BUILD_DIR)/buffer-cache-test
 	@timeout 10 $(BUILD_DIR)/buffer-cache-test
 	@echo "PASS [buffer-cache-test]: concurrent cache miss, exhaustion, relay, dirty eviction and bsync"
+
+.PHONY: minix-bmap-test
+minix-bmap-test: tools/minix_bmap_test.c src/kernel/fs/minix/minix.c \
+                 $(BUILD_DIR)/kernel/lib/bitmap.o \
+                 $(BUILD_DIR)/kernel/sync/mutex.o \
+                 $(BUILD_DIR)/kernel/sync/semaphore.o \
+                 $(BUILD_DIR)/kernel/sync/wait.o \
+                 $(BUILD_DIR)/kernel/common/string.o
+	@$(CC) -m32 -ffreestanding -nostdlib -static -fno-pie -no-pie -fno-stack-protector \
+		-ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-I$(SRC_DIR)/include -I$(SRC_DIR)/kernel/fs/minix -DXJOS -D__KERNEL__ $^ -o $(BUILD_DIR)/minix-bmap-test
+	@timeout 5 $(BUILD_DIR)/minix-bmap-test
+	@echo "PASS [minix-bmap-test]: L1/L2 indirect init, bread rollback, re-entry, 2-task concurrent extend and ENOSPC"

@@ -257,6 +257,153 @@ static void case_disk_cache_pressure(void) {
     report("disk_cache_pressure", ok, ok ? "48KB_sync_verify_ok" : "pressure_failed");
 }
 
+static bool write_block_at(fd_t fd, u32 blk_idx, u32 seed) {
+    char blk[1024];
+    for (int i = 0; i < 1024; i++)
+        blk[i] = (char)pattern_byte(seed, blk_idx * 1024u + (u32)i);
+    if (lseek(fd, (off_t)(blk_idx * 1024u), SEEK_SET) != (off_t)(blk_idx * 1024u))
+        return false;
+    return write_all(fd, blk, 1024) == 1024;
+}
+
+static bool verify_block_at(fd_t fd, u32 blk_idx, u32 seed, bool expect_zero) {
+    char blk[1024];
+    memset(blk, 0xCC, sizeof(blk));
+    if (lseek(fd, (off_t)(blk_idx * 1024u), SEEK_SET) != (off_t)(blk_idx * 1024u))
+        return false;
+    if (read_all(fd, blk, 1024) != 1024)
+        return false;
+    for (int i = 0; i < 1024; i++) {
+        u8 exp = expect_zero ? 0 : pattern_byte(seed, blk_idx * 1024u + (u32)i);
+        if ((u8)blk[i] != exp)
+            return false;
+    }
+    return true;
+}
+
+static bool run_concurrent_extend_file(const char *path, u32 seed_base) {
+    // Seed recycled disk blocks with non-zero bytes first
+    if (!write_pattern_file("/mnt/io_dirty.bin", seed_base ^ 0xA5u, 20 * 1024))
+        return false;
+    (void)unlink("/mnt/io_dirty.bin");
+
+    fd_t init_fd = open((char *)path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (init_fd < 0)
+        return false;
+    close(init_fd);
+
+    // 4 child processes concurrently extend the SAME file across direct + L1 indirect blocks
+    pid_t pids[4];
+    bool ok = true;
+    for (int c = 0; c < 4; c++) {
+        pids[c] = fork();
+        if (pids[c] < 0) {
+            ok = false;
+            break;
+        }
+        if (pids[c] == 0) {
+            fd_t fd = open((char *)path, O_RDWR, 0);
+            if (fd < 0)
+                exit(30 + c);
+            u32 base = (u32)c * 4096u;
+            char chunk[512];
+            for (u32 off = 0; off < 4096u; off += 512u) {
+                for (int i = 0; i < 512; i++)
+                    chunk[i] = (char)pattern_byte(seed_base + (u32)c, base + off + (u32)i);
+                if (lseek(fd, (off_t)(base + off), SEEK_SET) != (off_t)(base + off)) {
+                    close(fd);
+                    exit(40 + c);
+                }
+                if (write_all(fd, chunk, 512) != 512) {
+                    close(fd);
+                    exit(50 + c);
+                }
+            }
+            close(fd);
+            exit(0);
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        if (pids[c] > 0) {
+            int32 st = -1;
+            if (waitpid(pids[c], &st) != pids[c] || st != 0)
+                ok = false;
+        }
+    }
+    return ok;
+}
+
+static bool verify_concurrent_extend_file(const char *path, u32 seed_base) {
+    fd_t fd = open((char *)path, O_RDONLY, 0);
+    if (fd < 0)
+        return false;
+    char buf[512];
+    for (int c = 0; c < 4; c++) {
+        u32 base = (u32)c * 4096u;
+        for (u32 off = 0; off < 4096u; off += 512u) {
+            if (read_all(fd, buf, 512) != 512) {
+                close(fd);
+                return false;
+            }
+            for (int i = 0; i < 512; i++) {
+                if ((u8)buf[i] != pattern_byte(seed_base + (u32)c, base + off + (u32)i)) {
+                    close(fd);
+                    return false;
+                }
+            }
+        }
+    }
+    char extra = 0;
+    int tail = read(fd, &extra, 1);
+    close(fd);
+    return tail <= 0;
+}
+
+static const u32 l2_test_blocks[5] = { 6, 7, 518, 519, 1031 };
+
+static bool write_l1_l2_file(const char *path, u32 seed) {
+    fd_t fd = open((char *)path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0)
+        return false;
+    bool ok = true;
+    for (int i = 0; i < 5 && ok; i++)
+        ok = write_block_at(fd, l2_test_blocks[i], seed + (u32)i);
+    close(fd);
+    return ok;
+}
+
+static bool verify_l1_l2_file(const char *path, u32 seed) {
+    fd_t fd = open((char *)path, O_RDONLY, 0);
+    if (fd < 0)
+        return false;
+    bool ok = true;
+    for (int i = 0; i < 5 && ok; i++)
+        ok = verify_block_at(fd, l2_test_blocks[i], seed + (u32)i, false);
+    // Verify sparse holes read as all zeros
+    if (ok) ok = verify_block_at(fd, 100, 0, true);
+    if (ok) ok = verify_block_at(fd, 600, 0, true);
+    close(fd);
+    return ok;
+}
+
+static void case_disk_concurrent_extend(void) {
+    const char *path = "/mnt/io_ext.bin";
+    bool ok = run_concurrent_extend_file(path, 0xB0u);
+    if (ok)
+        ok = verify_concurrent_extend_file(path, 0xB0u);
+    (void)unlink((char *)path);
+    report("disk_concurrent_extend", ok, ok ? "4procs_extend_16KB_L1_exact" : "extend_failed");
+}
+
+static void case_disk_l1_l2_indirect(void) {
+    const char *path = "/mnt/io_l2.bin";
+    bool ok = write_l1_l2_file(path, 0xD0u);
+    if (ok)
+        ok = verify_l1_l2_file(path, 0xD0u);
+    (void)unlink((char *)path);
+    report("disk_l1_l2_indirect", ok, ok ? "L1_518_L2_519_1031_holes_ok" : "l1_l2_failed");
+}
+
 static void case_io_idle(void) {
     int rc = (int)test_cmd(TEST_IO_IDLE);
     char msg[48];
@@ -273,6 +420,8 @@ int run_io_tests(void) {
     case_disk_multisector();
     case_disk_concurrent_files();
     case_disk_concurrent_same();
+    case_disk_concurrent_extend();
+    case_disk_l1_l2_indirect();
     case_disk_cache_pressure();
     case_io_idle();
     printf("@@SUITE_SUMMARY:io:%d:%d@@\n", io_pass, io_fail);
@@ -284,8 +433,12 @@ int run_io_persist_write(void) {
     io_fail = 0;
     bool ok = write_pattern_file("/mnt/io_p.bin", 0xC5u, 8192);
     if (ok)
+        ok = run_concurrent_extend_file("/mnt/io_pe.bin", 0xE0u);
+    if (ok)
+        ok = write_l1_l2_file("/mnt/io_p2.bin", 0xF0u);
+    if (ok)
         sync();
-    report("io_persist_write", ok, ok ? "8KB_synced" : "write_failed");
+    report("io_persist_write", ok, ok ? "seq8KB_ext16KB_L2_synced" : "write_failed");
     printf("@@SUITE_SUMMARY:io_persist_write:%d:%d@@\n", io_pass, io_fail);
     return io_fail ? 1 : 0;
 }
@@ -294,10 +447,16 @@ int run_io_persist_verify(void) {
     io_pass = 0;
     io_fail = 0;
     bool ok = verify_pattern_file("/mnt/io_p.bin", 0xC5u, 8192);
+    if (ok)
+        ok = verify_concurrent_extend_file("/mnt/io_pe.bin", 0xE0u);
+    if (ok)
+        ok = verify_l1_l2_file("/mnt/io_p2.bin", 0xF0u);
     (void)unlink("/mnt/io_p.bin");
+    (void)unlink("/mnt/io_pe.bin");
+    (void)unlink("/mnt/io_p2.bin");
     if (ok)
         sync();
-    report("io_persist_verify", ok, ok ? "8KB_reboot_exact" : "reboot_mismatch");
+    report("io_persist_verify", ok, ok ? "seq8KB_ext16KB_L2_reboot_exact" : "reboot_mismatch");
     printf("@@SUITE_SUMMARY:io_persist_verify:%d:%d@@\n", io_pass, io_fail);
     return io_fail ? 1 : 0;
 }

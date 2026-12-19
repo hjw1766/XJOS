@@ -11,19 +11,20 @@
 #define BLOCK_SECS (BLOCK_SIZE / SECTOR_SIZE) // 1 block = 2 sectors
 
 typedef struct buffer_t {
-    char *data;         // buffer data ptr
-    dev_t dev;        // device number
-    idx_t block;    // block number
-    int count;      // reference count
-    list_node_t hnode;  // hash list node
-    // list_node_t rnode;  // buffer list node
+    char *data;             // buffer data ptr
+    dev_t dev;              // device number
+    idx_t block;            // block number
+    int count;              // reference count
+    list_node_t hnode;      // hash list node
 
-    list_node_t lru_node;   // node for free_list(clean & idle)
-    list_node_t dirty_node; // node for dirty_list(all dirty buffers) 
+    list_node_t lru_node;   // node for free_list (idle buffers, count == 0)
+    list_node_t dirty_node; // node for dirty_list (all dirty buffers)
 
-    mutex_t lock;    // buffer lock
-    bool dirty;    // has been modified
-    bool valid;    // has been read from disk
+    mutex_t lock;           // per-buffer I/O lock (outer to cache_lock)
+    bool dirty;             // has been modified
+    bool valid;             // has been read from disk
+    u32 dirty_seq;          // incremented on every dirty mark (guards writeback)
+    u32 sync_gen;           // last bsync pass that attempted this buffer
 } buffer_t;
 
 void bdirty(buffer_t *bf, bool dirty);
@@ -37,4 +38,4 @@ void buffer_init();
 
 void bsync();
 
-#endif //XJOS_BUFFER_H
+#endif // XJOS_BUFFER_H

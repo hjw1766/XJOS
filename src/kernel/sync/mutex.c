@@ -10,13 +10,17 @@ void mutex_init(mutex_t *lock) {
 }
 
 
-void mutex_lock(mutex_t *lock) {
+static err_t lock_mode(mutex_t *lock, wait_mode_t mode) {
     irqsave_t intr = irqsave();
 
     // try get lock
     task_t *current = running_task();
     if (lock->holder != current) {
-        sem_wait(&lock->sem);
+        err_t rc = sem_wait_mode(&lock->sem, mode);
+        if (rc < EOK) {
+            irqrestore(intr);
+            return rc;
+        }
         // get success, set holder
         assert(lock->repeat == 0 && lock->holder == NULL);
         lock->holder = current;
@@ -26,6 +30,16 @@ void mutex_lock(mutex_t *lock) {
     }
 
     irqrestore(intr);
+    return EOK;
+}
+
+void mutex_lock(mutex_t *lock) {
+    err_t rc = lock_mode(lock, WAIT_UNINTERRUPTIBLE);
+    assert(rc == EOK);
+}
+
+err_t mutex_lock_interruptible(mutex_t *lock) {
+    return lock_mode(lock, WAIT_INTERRUPTIBLE);
 }
 
 

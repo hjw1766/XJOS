@@ -1,53 +1,38 @@
 #include <xjos/mutex.h>
 #include <xjos/interrupt.h>
-#include <xjos/task.h>
-#include <xjos/task.h>
-#include <xjos/debug.h>
-#include <xjos/errno.h>
-
-
-#define LOGK(fmt, args...) DEBUGK(fmt, ##args)
-
+#include <xjos/assert.h>
 
 void sem_init(semaphore_t *sem) {
     sem->value = 1;
-    list_init(&sem->waiters);
+    wait_queue_init(&sem->waiters);
 }
 
+err_t sem_wait_mode(semaphore_t *sem, wait_mode_t mode) {
+    irqsave_t intr = irqsave();
+    while (sem->value == 0) {
+        err_t rc = wait_queue_sleep_locked(&sem->waiters, mode, TIMELESS);
+        if (rc < EOK) {
+            irqrestore(intr);
+            return rc;
+        }
+    }
+    assert(sem->value == 1);
+    sem->value = 0;
+    irqrestore(intr);
+    return EOK;
+}
 
 void sem_wait(semaphore_t *sem) {
-    irqsave_t intr = irqsave();
-
-    task_t *current = running_task();
-
-    while (sem->value == 0) 
-        task_block(current, &sem->waiters, TASK_BLOCKED, TIMELESS);
-
-    assert(sem->value == 1);
-    
-    sem->value--;
-    assert(sem->value == 0);
-
-    // task wakeup
-    irqrestore(intr);
+    err_t rc = sem_wait_mode(sem, WAIT_UNINTERRUPTIBLE);
+    assert(rc == EOK);
 }
-
 
 void sem_post(semaphore_t *sem) {
     irqsave_t intr = irqsave();
-
     assert(sem->value == 0);
-
-    sem->value++;
-    assert(sem->value == 1);
-
-    if (!list_empty(&sem->waiters)) {
-        task_t *task = list_entry(sem->waiters.head.prev, task_t, node);
-        assert(task->magic == XJOS_MAGIC);
-        task_unblock(task, EOK);
-
+    sem->value = 1;
+    // Preserve the existing task-context handoff after releasing the permit.
+    if (wait_queue_wake_one(&sem->waiters, EOK))
         task_yield();
-    }
-
     irqrestore(intr);
 }

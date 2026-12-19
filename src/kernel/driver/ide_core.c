@@ -30,28 +30,42 @@ void ide_handler(int vector) {
     send_eoi(vector);
 
     // exp. vector = 0x20 + 0xe = 0x2e, 0x2e - 0x20 - 0xe = 0
-    ide_ctrl_t *ctrl = &controllers[vector - IRQ_HARDDISK - 0x20];
+    int idx = vector - IRQ_HARDDISK - 0x20;
+    if (idx < 0 || idx >= IDE_CTRL_NR)
+        return;
 
-    // clear IRQ
+    ide_ctrl_t *ctrl = &controllers[idx];
+    ide_completion_t *icomp = &completions[idx];
+
+    // Always read IDE_STATUS to clear the hardware IRQ line.
     u8 state = inb(ctrl->iobase + IDE_STATUS);
     MM_TRACEK("harddisk interrupt vector %d state 0x%x\n", vector, state);
 
-    ide_completion_t *comp = &completions[vector - IRQ_HARDDISK - 0x20];
-    if (comp->waiter) {
-        comp->status = state;
-        comp->done = true;
-        if (comp->waiter->state == TASK_BLOCKED)
-            task_unblock(comp->waiter, EOK);
+    if (!completion_armed(&icomp->comp))
+        return;
+
+    u32 payload = state;
+    if (icomp->dma) {
+        u8 bm_status = inb(ctrl->bmbase + BM_STATUS_REG);
+        // Ignore a spurious IRQ while Bus Master DMA has not raised BM_SR_INT
+        // and the drive is still busy transferring.
+        if (!(bm_status & BM_SR_INT) && (state & IDE_SR_BSY))
+            return;
+        payload |= ((u32)bm_status << 8);
     }
+
+    completion_complete(&icomp->comp, payload);
 }
 
 void ide_delay() {
-    task_sleep(1);     // wait for 25ms, enough for most operations to complete
+    irqsave_t saved = irqsave();
+    task_sleep(1);
+    irqrestore(saved);
 }
 
 void ide_error(ide_ctrl_t *ctrl) {
     u8 error = inb(ctrl->iobase + IDE_ERR);
-    
+
     if (error & IDE_ER_BBK)
         LOGK("bad block\n");
     if (error & IDE_ER_UNC)
@@ -70,37 +84,58 @@ void ide_error(ide_ctrl_t *ctrl) {
         LOGK("address mark not found\n");
 }
 
-err_t ide_busy_wait(ide_ctrl_t *ctrl, u8 mask, int timeout_ms) {
-    int expires = timer_expire_jiffies(timeout_ms);
+static err_t ide_wait_status(ide_ctrl_t *ctrl, u8 mask, int timeout_ms, bool check_err) {
+    u32 expires = (u32)timer_expire_jiffies((u32)timeout_ms);
 
     while (true) {
+        u8 state = inb(ctrl->iobase + IDE_ALT_STATUS);
+
+        if (!(state & IDE_SR_BSY)) {
+            if (check_err && (state & (IDE_SR_ERR | IDE_SR_DWF))) {
+                ide_error(ctrl);
+                return -EIO;
+            }
+            if ((state & mask) == mask)
+                return EOK;
+        }
+
         if (timeout_ms > 0 && timer_is_expires(expires)) {
-            LOGK("ide busy wait timeout\n");
+            LOGK("ide busy wait timeout (status=0x%02x mask=0x%02x)\n", state, mask);
             return -ETIME;
         }
 
-        u8 state = inb(ctrl->iobase + IDE_ALT_STATUS);
-        if (state & IDE_SR_ERR) { // error
-            ide_error(ctrl);
-            ide_reset_controller(ctrl);
-            return -EIO;
-        }
-        
-        if (state & IDE_SR_BSY) { // dv busy
-            ide_delay();
-            continue;
-        }
-        
-        if ((state & mask) == mask) // wait state done
-            return EOK;
-    }      
+        ide_delay();
+    }
+}
+
+err_t ide_busy_wait(ide_ctrl_t *ctrl, u8 mask, int timeout_ms) {
+    return ide_wait_status(ctrl, mask, timeout_ms, true);
 }
 
 err_t ide_reset_controller(ide_ctrl_t *ctrl) {
-    outb(ctrl->iobase + IDE_CONTROL, IDE_CTRL_SRST);
+    ide_completion_t *icomp = &completions[ctrl - controllers];
+
+    // Software reset clears drive selection back to drive 0 and aborts any
+    // in-flight command. Keep completion disarmed and mask ATA IRQ during SRST.
+    irqsave_t saved = irqsave();
+    icomp->dma = false;
+    completion_disarm(&icomp->comp);
+    ctrl->active = NULL;
+    ctrl->devsel = 0xFF;
+    outb(ctrl->iobase + IDE_CONTROL, IDE_CTRL_SRST | IDE_CTRL_NIEN);
+    irqrestore(saved);
+
     ide_delay();
+
     outb(ctrl->iobase + IDE_CONTROL, ctrl->control);
-    return ide_busy_wait(ctrl, IDE_SR_NULL, IDE_TIMEOUT);
+    ide_delay();
+
+    // Wait for BSY to clear without recursing back into ide_reset_controller.
+    err_t ret = ide_wait_status(ctrl, IDE_SR_NULL, IDE_TIMEOUT, false);
+
+    // Clear any latched interrupt status before handing the controller back.
+    (void)inb(ctrl->iobase + IDE_STATUS);
+    return ret;
 }
 
 void ide_select_device(ide_disk_t *disk, u8 devsel) {
@@ -125,7 +160,7 @@ void ide_select_sector(ide_disk_t *disk, u32 lba, u8 count) {
 
     // 0x1F2 <- count
     outb(ctrl->iobase + IDE_SECTOR, count);
-    
+
     // LBA address 0-23
     outb(ctrl->iobase + IDE_LBA_LOW, lba & 0xFF);
     outb(ctrl->iobase + IDE_LBA_MID, (lba >> 8) & 0xFF);
@@ -155,7 +190,7 @@ err_t ide_probe_device(ide_disk_t *disk) {
 
 int ide_interface_type(ide_disk_t *disk) {
     outb(disk->ctrl->iobase + IDE_COMMAND, IDE_CMD_DIAGNOSTIC);
-    if(ide_busy_wait(disk->ctrl, IDE_SR_NULL, IDE_TIMEOUT) < EOK)
+    if (ide_busy_wait(disk->ctrl, IDE_SR_NULL, IDE_TIMEOUT) < EOK)
         return IDE_INTERFACE_UNKNOWN;
 
     outb(disk->ctrl->iobase + IDE_HDDEVSEL, disk->selector & IDE_SEL_MASK);
@@ -181,7 +216,6 @@ int ide_interface_type(ide_disk_t *disk) {
 
 void ide_fixstrings(char *buf, u32 len) {
     for (size_t i = 0; i < len; i += 2) {
-        // swap pairs of bytes
         register char ch = buf[i];
         buf[i] = buf[i + 1];
         buf[i + 1] = ch;
@@ -194,29 +228,25 @@ err_t ide_identify(ide_disk_t *disk, u16 *buf) {
     LOGK("identifing disk %s...\n", disk->name);
     ide_ctrl_t *ctrl = disk->ctrl;
 
-    /*
-        lock - select disk - wait - send identify cmd - wait - read data - unlock
-    */
     mutex_lock(&ctrl->lock);
     ide_select_drive(disk);
 
     int ret = EOK;
 
     outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_IDENTIFY);
-    if(ide_busy_wait(ctrl, IDE_SR_NULL, IDE_TIMEOUT) < EOK)
+    if ((ret = ide_busy_wait(ctrl, IDE_SR_NULL, IDE_TIMEOUT)) < EOK)
         goto rollback;
-    
+
     ide_params_t *params = (ide_params_t *)buf;
-    // read 512 bytes -> buf
     ide_pio_read_sector(disk, buf);
 
-    ide_fixstrings(params->serial, sizeof(params->serial));
+    ide_fixstrings((char *)params->serial, sizeof(params->serial));
     LOGK("disk %s serial number %s\n", disk->name, params->serial);
 
-    ide_fixstrings(params->firmware, sizeof(params->firmware));
+    ide_fixstrings((char *)params->firmware, sizeof(params->firmware));
     LOGK("disk %s firmware version %s\n", disk->name, params->firmware);
 
-    ide_fixstrings(params->model, sizeof(params->model));
+    ide_fixstrings((char *)params->model, sizeof(params->model));
     LOGK("disk %s model number %s\n", disk->name, params->model);
 
     if (params->total_lba == 0) {
@@ -224,7 +254,6 @@ err_t ide_identify(ide_disk_t *disk, u16 *buf) {
         goto rollback;
     }
     LOGK("disk %s total lba %d\n", disk->name, params->total_lba);
-
 
     disk->total_lba = params->total_lba;
     disk->cylinders = params->cylinders;
@@ -241,11 +270,9 @@ rollback:
 }
 
 void ide_part_init(ide_disk_t *disk, u16 *buf) {
-    // disk died
     if (!disk->total_lba)
         return;
 
-    // read mbr
     ide_pio_read(disk, buf, 1, 0, 0);
 
     boot_sector_t *boot = (boot_sector_t *)buf;
@@ -293,7 +320,7 @@ void ide_part_init(ide_disk_t *disk, u16 *buf) {
 void ide_ctrl_init() {
     int iotype = IDE_TYPE_PIO;
     u16 bmbase = 0;
-    
+
     pci_device_t *device = pci_find_device_by_class(PCI_CLASS_STORAGE_IDE);
 
     if (device && ide_bus_master_capable(device) && ide_legacy_compat_mode(device) && ide_find_bus_master_base(device, &bmbase)) {
@@ -306,16 +333,20 @@ void ide_ctrl_init() {
         LOGK("PCI IDE controller fallback to PIO (mode or bus master unsupported)\n");
     }
 
-    // init controller
     u16 *buf = (u16 *)alloc_kpage(1);
     for (size_t cidx = 0; cidx < IDE_CTRL_NR; cidx++) {
         ide_ctrl_t *ctrl = &controllers[cidx];
-        sprintf(ctrl->name, "ide%u", cidx); // ide0 ide1
+        ide_completion_t *icomp = &completions[cidx];
+
+        sprintf(ctrl->name, "ide%u", cidx);
         mutex_init(&ctrl->lock);
+        completion_init(&icomp->comp);
+        icomp->dma = false;
+
         ctrl->active = NULL;
         ctrl->devsel = 0xFF;
         ctrl->iotype = iotype;
-        ctrl->bmbase = bmbase + cidx * 8; // 每个控制器占用 8 字节的总线主控寄存器空间
+        ctrl->bmbase = bmbase + cidx * 8;
 
         if (cidx) {
             ctrl->iobase = IDE_IOBASE_SECONDARY;
@@ -323,14 +354,14 @@ void ide_ctrl_init() {
             ctrl->iobase = IDE_IOBASE_PRIMARY;
         }
 
-        ctrl->control = inb(ctrl->iobase + IDE_CONTROL);
+        // IDE_CONTROL is write-only (reading that port returns IDE_ALT_STATUS).
+        ctrl->control = IDE_CTRL_HD15;
+        outb(ctrl->iobase + IDE_CONTROL, ctrl->control);
 
         for (size_t didx = 0; didx < IDE_DISK_NR; didx++) {
             ide_disk_t *disk = &ctrl->disks[didx];
-            // hda, hdb...
             sprintf(disk->name, "hd%c", 'a' + cidx * 2 + didx);
-            
-            // hda ctrl -> ide0
+
             disk->ctrl = ctrl;
 
             if (didx) {
@@ -368,10 +399,10 @@ void ide_install() {
         ide_ctrl_t *ctrl = &controllers[cidx];
         for (size_t didx = 0; didx < IDE_DISK_NR; didx++) {
             ide_disk_t *disk = &ctrl->disks[didx];
-            void *read = ide_pio_read;
-            void *write = ide_pio_write;
+            int (*read)(void *, void *, size_t, idx_t, int) = ide_pio_read;
+            int (*write)(void *, void *, size_t, idx_t, int) = ide_pio_write;
 
-            if (!disk->total_lba)   // disk died
+            if (!disk->total_lba)
                 continue;
             if (disk->dma) {
                 read = ide_udma_read;
@@ -379,35 +410,34 @@ void ide_install() {
             }
             if (disk->interface == IDE_INTERFACE_ATA) {
                 dev_t dev = device_install(
-                    DEV_BLOCK, DEV_IDE_DISK, 
+                    DEV_BLOCK, DEV_IDE_DISK,
                     disk, disk->name, 0,
                     &(device_ops_t){
                         ide_pio_ioctl, read, write});
-            
-            for (size_t i = 0; i < IDE_PART_NR; i++) {
-                ide_part_t *part = &disk->parts[i];
-                if (!part->count)
-                    continue;
-                device_install(DEV_BLOCK, DEV_IDE_PART, 
-                    part, part->name, dev,
-                    &(device_ops_t){
-                        ide_pio_part_ioctl, ide_pio_part_read, ide_pio_part_wrtie});
-            }     
-        }
+
+                for (size_t i = 0; i < IDE_PART_NR; i++) {
+                    ide_part_t *part = &disk->parts[i];
+                    if (!part->count)
+                        continue;
+                    device_install(DEV_BLOCK, DEV_IDE_PART,
+                        part, part->name, dev,
+                        &(device_ops_t){
+                            ide_pio_part_ioctl, ide_pio_part_read, ide_pio_part_wrtie});
+                }
+            }
         }
     }
 }
 
 void ide_init() {
     LOGK("ide init...\n");
-    
-    // register int
+
     set_interrupt_handler(IRQ_HARDDISK, ide_handler);
     set_interrupt_handler(IRQ_HARDDISK2, ide_handler);
     set_interrupt_mask(IRQ_HARDDISK, true);
     set_interrupt_mask(IRQ_HARDDISK2, true);
     set_interrupt_mask(IRQ_CASCADE, true);
-    
+
     ide_ctrl_init();
 
     ide_install();

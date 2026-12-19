@@ -1,3 +1,6 @@
+#ifndef XJOS_IDE_INTERNAL_H
+#define XJOS_IDE_INTERNAL_H
+
 #include <hardware/ide.h>
 #include <hardware/io.h>
 #include <xjos/printk.h>
@@ -5,6 +8,7 @@
 #include <xjos/memory.h>
 #include <xjos/interrupt.h>
 #include <xjos/task.h>
+#include <xjos/completion.h>
 #include <xjos/string.h>
 #include <xjos/debug.h>
 #include <xjos/assert.h>
@@ -12,7 +16,6 @@
 #include <xjos/timer.h>
 #include <xjos/errno.h>
 #include <hardware/pci.h>
-
 
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
 
@@ -23,19 +26,19 @@
 #define IDE_IOBASE_SECONDARY 0x170  // slave
 
 // IDE Register Offsets (relative to iobase, e.g., 0x1F0)
-#define IDE_DATA 0x0000     // Data Register (Read/Write data)
-#define IDE_ERR 0x0001      // Error Register (Read)
-#define IDE_FEATURE 0x0001  // Feature Register (Write)
-#define IDE_SECTOR 0x0002   // Sector Count Register
-#define IDE_LBA_LOW 0x0003  // LBA Low Byte Register
+#define IDE_DATA 0x0000       // Data Register (Read/Write data)
+#define IDE_ERR 0x0001        // Error Register (Read)
+#define IDE_FEATURE 0x0001    // Feature Register (Write)
+#define IDE_SECTOR 0x0002     // Sector Count Register
+#define IDE_LBA_LOW 0x0003    // LBA Low Byte Register
 #define IDE_CHS_SECTOR 0x0003 // CHS Sector location
-#define IDE_LBA_MID 0x0004  // LBA Mid Byte Register
+#define IDE_LBA_MID 0x0004    // LBA Mid Byte Register
 #define IDE_CHS_CYL 0x0004    // CHS Cylinder low byte
-#define IDE_LBA_HIGH 0x0005 // LBA High Byte Register
+#define IDE_LBA_HIGH 0x0005   // LBA High Byte Register
 #define IDE_CHS_CYH 0x0005    // CHS Cylinder high byte
-#define IDE_HDDEVSEL 0x0006 // Drive/Head Select Register
-#define IDE_STATUS 0x0007   // Status Register (Read)
-#define IDE_COMMAND 0x0007  // Command Register (Write)
+#define IDE_HDDEVSEL 0x0006   // Drive/Head Select Register
+#define IDE_STATUS 0x0007     // Status Register (Read)
+#define IDE_COMMAND 0x0007    // Command Register (Write)
 
 // These are on the second IO range (iobase + 0x206)
 #define IDE_ALT_STATUS 0x0206 // Alternate Status Register (Read)
@@ -43,9 +46,9 @@
 #define IDE_DEVCTRL 0x0206    // (Alias for Device Control)
 
 // IDE Commands (written to IDE_COMMAND register)
-#define IDE_CMD_READ 0x20     // Read Sectors
-#define IDE_CMD_WRITE 0x30    // Write Sectors
-#define IDE_CMD_IDENTIFY 0xEC // Identify Drive
+#define IDE_CMD_READ 0x20       // Read Sectors
+#define IDE_CMD_WRITE 0x30      // Write Sectors
+#define IDE_CMD_IDENTIFY 0xEC   // Identify Drive
 #define IDE_CMD_DIAGNOSTIC 0x90 // Run Diagnostics
 #define IDE_CMD_READ_UDMA 0xC8  // UDMA read
 #define IDE_CMD_WRITE_UDMA 0xCA // UDMA write
@@ -62,7 +65,7 @@
 #define IDE_SR_BSY 0x80  // Controller busy
 
 // IDE Control Register Bits (written to IDE_CONTROL)
-#define IDE_CTRL_HD15 0x00 // Use 4 bits for head (not used, was 0x08)
+#define IDE_CTRL_HD15 0x00 // Normal operation (interrupts enabled)
 #define IDE_CTRL_SRST 0x04 // Soft reset
 #define IDE_CTRL_NIEN 0x02 // Disable interrupts
 
@@ -114,15 +117,10 @@
 typedef enum PART_FS {
     PART_FS_FAT12 = 1,      // fat 12
     PART_FS_EXTENDED = 5,   // extend part
-    PART_FS_MINIX = 0x80,   // minux
+    PART_FS_MINIX = 0x80,   // minix
     PART_FS_LINUX = 0x83    // linux
-}PART_FS;
+} PART_FS;
 
-/*
- * This structure maps the 512-byte data block returned by
- * the ATA IDENTIFY DEVICE command. The comments indicate the
- * word offset (1 word = 2 bytes) as per the specification.
- */
 typedef struct ide_params_t
 {
     u16 config;                     // 0: General configuration bits
@@ -159,16 +157,11 @@ typedef struct ide_params_t
     u16 integrity;                  // 255: Checksum / Integrity word
 } _packed ide_params_t;
 
-
 extern ide_ctrl_t controllers[IDE_CTRL_NR];
 
-// A command completes exactly once: an IRQ marks it done and records the
-// status register, or the caller times out. Checking `done` before sleeping
-// closes the window where the interrupt lands before the task blocks.
 typedef struct ide_completion_t {
-    task_t *waiter;
-    bool done;
-    u8 status;
+    completion_t comp;
+    bool dma;
 } ide_completion_t;
 
 extern ide_completion_t completions[IDE_CTRL_NR];
@@ -197,8 +190,8 @@ err_t ide_setup_dma(ide_ctrl_t *ctrl, int cmd, char *buf, u32 len);
 void ide_start_dma(ide_ctrl_t *ctrl);
 err_t ide_stop_dma(ide_ctrl_t *ctrl);
 err_t ide_dma_transfer(ide_disk_t *disk, void *buf, u8 count, idx_t lba, u8 bm_cmd, u8 ata_cmd);
-err_t ide_udma_read(ide_disk_t *disk, void *buf, u8 count, idx_t lba);
-err_t ide_udma_write(ide_disk_t *disk, void *buf, u8 count, idx_t lba);
+int ide_udma_read(void *dev, void *buf, size_t count, idx_t lba, int flags);
+int ide_udma_write(void *dev, void *buf, size_t count, idx_t lba, int flags);
 err_t ide_probe_device(ide_disk_t *disk);
 int ide_interface_type(ide_disk_t *disk);
 void ide_fixstrings(char *buf, u32 len);
@@ -207,3 +200,5 @@ void ide_part_init(ide_disk_t *disk, u16 *buf);
 void ide_ctrl_init();
 void ide_install();
 void ide_init();
+
+#endif /* XJOS_IDE_INTERNAL_H */

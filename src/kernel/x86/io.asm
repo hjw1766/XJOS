@@ -97,3 +97,34 @@ outl:
 
     leave 
     ret
+global insw
+insw:
+    push ebp
+    mov ebp, esp
+    push edi
+
+    mov edx, [ebp + 8]
+    mov edi, [ebp + 12]
+    mov ecx, [ebp + 16]
+    cld
+    rep insw
+
+    pop edi
+    leave
+    ret
+
+global outsw
+outsw:
+    push ebp
+    mov ebp, esp
+    push esi
+
+    mov edx, [ebp + 8]
+    mov esi, [ebp + 12]
+    mov ecx, [ebp + 16]
+    cld
+    rep outsw
+
+    pop esi
+    leave
+    ret

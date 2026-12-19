@@ -2,15 +2,17 @@
 
 void ide_pio_read_sector(ide_disk_t *disk, u16 *buf) {
     u16 port = disk->ctrl->iobase + IDE_DATA;
-    asm volatile("cld; rep insw" : "+D"(buf) : "d"(port), "c"(SECTOR_SIZE / 2) : "memory");
+    insw(port, buf, SECTOR_SIZE / 2);
 }
 
 void ide_pio_write_sector(ide_disk_t *disk, u16 *buf) {
     u16 port = disk->ctrl->iobase + IDE_DATA;
-    asm volatile("cld; rep outsw" : : "S"(buf), "d"(port), "c"(SECTOR_SIZE / 2) : "memory");
+    outsw(port, buf, SECTOR_SIZE / 2);
 }
 
 int ide_pio_ioctl(void *dev, int cmd, void *args, int flags) {
+    (void)args;
+    (void)flags;
     ide_disk_t *disk = dev;
     switch (cmd) {
         case DEV_CMD_SECTOR_START:
@@ -18,66 +20,75 @@ int ide_pio_ioctl(void *dev, int cmd, void *args, int flags) {
         case DEV_CMD_SECTOR_SIZE:
             return disk->total_lba;
         default:
-            panic("device command %d can't recognized\n");
+            panic("device command %d can't recognized\n", cmd);
             break;
     }
 }
 
 static int pio_read_chunk(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    (void)flags;
     ide_disk_t *disk = dev;
 
     if (count == 0 || count > 0xFF)
         return -EINVAL;
-    assert(count > 0);
-    assert(!get_interrupt_state());     // interrupts must be disabled
 
     ide_ctrl_t *ctrl = disk->ctrl;
+    ide_completion_t *icomp = &completions[ctrl - controllers];
 
     mutex_lock(&ctrl->lock);
 
     int ret = -EIO;
 
-    // lock -  select disk - wait - select sector
-    // send read cmd - unlock
     ide_select_device(disk, ((lba >> 24) & 0xf) | disk->selector);
 
-    if((ret = ide_busy_wait(ctrl, IDE_SR_DRDY, IDE_TIMEOUT)) < EOK)
+    if ((ret = ide_busy_wait(ctrl, IDE_SR_DRDY, IDE_TIMEOUT)) < EOK)
         goto rollback;
 
-    ide_select_sector(disk, lba, count);
+    ide_select_sector(disk, lba, (u8)count);
 
-    task_t *task = running_task();
-    ide_completion_t *comp = &completions[ctrl - controllers];
-
-    // arm the completion before the command: the IRQ may land before we sleep
-    comp->waiter = task;
-    comp->done = false;
-    comp->status = 0;
-
+    // Arm the completion and issue the command with IF=0 so no IRQ can race
+    // before arming or get lost before completion_wait().
+    irqsave_t saved = irqsave();
+    icomp->dma = false;
+    completion_reinit(&icomp->comp);
     outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_READ);
+    irqrestore(saved);
 
     for (size_t i = 0; i < count; i++) {
-        if (!comp->done) {
-            if ((ret = task_block(task, NULL, TASK_BLOCKED, IDE_TIMEOUT)) < EOK)
-                goto rollback;
-        }
-        if (comp->done && (comp->status & (IDE_SR_ERR | IDE_SR_DWF))) {
+        u32 status = 0;
+        ret = completion_wait(&icomp->comp, IDE_TIMEOUT, &status);
+        if (ret < EOK)
+            goto rollback;
+
+        if (status & (IDE_SR_ERR | IDE_SR_DWF)) {
+            ide_error(ctrl);
             ret = -EIO;
             goto rollback;
         }
-        comp->done = false;
 
         // DRQ, cpu ready to receive data
         if ((ret = ide_busy_wait(ctrl, IDE_SR_DRQ, IDE_TIMEOUT)) < EOK)
             goto rollback;
-        // sector i
+
         u32 offset = ((u32)buf + i * SECTOR_SIZE);
-        ide_pio_read_sector(disk, (u16 *)offset);
+        if (i + 1 < count) {
+            // Reading the final word of sector i triggers the drive to prepare
+            // sector i+1 and raise the next IRQ; arm BEFORE draining sector i.
+            saved = irqsave();
+            completion_reinit(&icomp->comp);
+            ide_pio_read_sector(disk, (u16 *)offset);
+            irqrestore(saved);
+        } else {
+            ide_pio_read_sector(disk, (u16 *)offset);
+        }
     }
     ret = EOK;
 
 rollback:
-    comp->waiter = NULL;
+    completion_disarm(&icomp->comp);
+    icomp->dma = false;
+    if (ret < EOK)
+        ide_reset_controller(ctrl);
     mutex_unlock(&ctrl->lock);
 
     return ret;
@@ -86,6 +97,8 @@ rollback:
 // A single ATA command moves at most 256 sectors because the count register is
 // 8 bit wide: split larger requests here so callers do not have to care.
 int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    if (count == 0)
+        return -EINVAL;
     while (count) {
         u8 chunk = count > 0xFF ? 0xFF : (u8)count;
         int ret = pio_read_chunk(dev, buf, chunk, lba, flags);
@@ -99,34 +112,30 @@ int ide_pio_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
 }
 
 static int pio_write_chunk(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    (void)flags;
     ide_disk_t *disk = dev;
 
     if (count == 0 || count > 0xFF)
         return -EINVAL;
-    assert(count > 0);
-    assert(!get_interrupt_state());
 
     ide_ctrl_t *ctrl = disk->ctrl;
+    ide_completion_t *icomp = &completions[ctrl - controllers];
 
     mutex_lock(&ctrl->lock);
 
     int ret = EOK;
 
-    MM_TRACEK("write lab 0x%x\n", lba);
+    MM_TRACEK("write lba 0x%x\n", lba);
 
     ide_select_device(disk, ((lba >> 24) & 0xf) | disk->selector);
-    if((ret = ide_busy_wait(ctrl, IDE_SR_DRDY, IDE_TIMEOUT)) < EOK)
+    if ((ret = ide_busy_wait(ctrl, IDE_SR_DRDY, IDE_TIMEOUT)) < EOK)
         goto rollback;
-    ide_select_sector(disk, lba, count);
+    ide_select_sector(disk, lba, (u8)count);
 
-    task_t *task = running_task();
-    ide_completion_t *comp = &completions[ctrl - controllers];
-
-    // arm the completion before the command: the IRQ may land before we sleep
-    comp->waiter = task;
-    comp->done = false;
-    comp->status = 0;
-
+    // ATA PIO write sets DRQ without firing an IRQ on command issue; keep
+    // completion disarmed until each sector is written.
+    icomp->dma = false;
+    completion_disarm(&icomp->comp);
     outb(ctrl->iobase + IDE_COMMAND, IDE_CMD_WRITE);
 
     for (size_t i = 0; i < count; i++) {
@@ -134,16 +143,19 @@ static int pio_write_chunk(void *dev, void *buf, size_t count, idx_t lba, int fl
         if ((ret = ide_busy_wait(ctrl, IDE_SR_DRQ, IDE_TIMEOUT)) < EOK)
             goto rollback;
 
-        comp->done = false;
         u32 offset = ((u32)buf + i * SECTOR_SIZE);
+        irqsave_t saved = irqsave();
+        completion_reinit(&icomp->comp);
         ide_pio_write_sector(disk, (u16 *)offset);
+        irqrestore(saved);
 
-        // block until the drive reports the block has been written
-        if (!comp->done) {
-            if ((ret = task_block(task, NULL, TASK_BLOCKED, IDE_TIMEOUT)) < EOK)
-                goto rollback;
-        }
-        if (comp->status & (IDE_SR_ERR | IDE_SR_DWF)) {
+        u32 status = 0;
+        ret = completion_wait(&icomp->comp, IDE_TIMEOUT, &status);
+        if (ret < EOK)
+            goto rollback;
+
+        if (status & (IDE_SR_ERR | IDE_SR_DWF)) {
+            ide_error(ctrl);
             ret = -EIO;
             goto rollback;
         }
@@ -151,13 +163,18 @@ static int pio_write_chunk(void *dev, void *buf, size_t count, idx_t lba, int fl
     ret = EOK;
 
 rollback:
-    comp->waiter = NULL;
+    completion_disarm(&icomp->comp);
+    icomp->dma = false;
+    if (ret < EOK)
+        ide_reset_controller(ctrl);
     mutex_unlock(&ctrl->lock);
 
     return ret;
 }
 
 int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
+    if (count == 0)
+        return -EINVAL;
     while (count) {
         u8 chunk = count > 0xFF ? 0xFF : (u8)count;
         int ret = pio_write_chunk(dev, buf, chunk, lba, flags);
@@ -171,6 +188,8 @@ int ide_pio_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
 }
 
 int ide_pio_part_ioctl(void *dev, int cmd, void *args, int flags) {
+    (void)args;
+    (void)flags;
     ide_part_t *part = dev;
     switch (cmd) {
         case DEV_CMD_SECTOR_START:
@@ -178,7 +197,7 @@ int ide_pio_part_ioctl(void *dev, int cmd, void *args, int flags) {
         case DEV_CMD_SECTOR_SIZE:
             return part->count;
         default:
-            panic("device command %d can't recognized\n");
+            panic("device command %d can't recognized\n", cmd);
             break;
     }
 }

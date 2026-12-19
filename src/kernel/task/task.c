@@ -411,7 +411,6 @@ extern void sys_close();
 
 void task_exit(int status) {
     task_t *task = running_task();
-    task->state = TASK_DIED;
     task->status = status;
 
     task_kill_session(task);
@@ -451,7 +450,14 @@ void task_exit(int status) {
     }
 
 
-    // 3. 处理孤儿进程：将当前进程的子进程过继给 init (PID 1)
+    LOGK("task %s 0x%p exit...\n", task->name, task);
+
+    // 3. Disable interrupts and transition to TASK_DIED only after all
+    // potentially-blocking cleanup (iput/bwrite/mutex/LOGK) is done; otherwise
+    // a wakeup inside cleanup resets state to TASK_RUNNING and schedule()
+    // would re-enqueue this dying task and return to user mode.
+    (void)irqsave();
+
     task_t *parent = tasks_table[task->ppid];
     if (!parent) parent = tasks_table[1]; // Fallback to Init
 
@@ -462,17 +468,18 @@ void task_exit(int status) {
         list_pushback(&parent->children, &child->sibling);
     }
 
-    LOGK("task %s 0x%p exit...\n", task->name, task);
+    task->state = TASK_DIED;
 
     // 4. 通知父进程
     // 如果父进程正在等待 (WAITING) 且条件满足，则唤醒它
-    if (parent->state == TASK_WAITING && 
+    if (parent->state == TASK_WAITING &&
        (parent->waitpid == -1 || parent->waitpid == task->pid)) {
         task_unblock(parent, EOK);
     }
-    
+
     // 5. 调度 (永不返回)
     schedule();
+    panic("task_exit: schedule returned to dead task %s\n", task->name);
 }
 
 pid_t task_waitpid(pid_t pid, int32 *status) {

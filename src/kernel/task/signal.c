@@ -119,10 +119,13 @@ int sys_kill(pid_t pid, int sig) {
         return EOF; // 不允许杀死 init 进程
 
     LOGK("kill task %s pid %d signal %d\n", task->name, pid, sig);
+    irqsave_t saved = irqsave();
     task_post_signal(task, sig);
-    if (task->state == TASK_WAITING || task->state == TASK_SLEEPING) {
+    if ((task->state == TASK_WAITING || task->state == TASK_SLEEPING) &&
+        task_signal_pending(task)) {
         task_unblock(task, -EINTR);
     }
+    irqrestore(saved);
     return 0;
 }
 

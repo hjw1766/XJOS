@@ -1,5 +1,6 @@
 #include <xjos/task.h>
 #include <xjos/timer.h>
+#include <xjos/interrupt.h>
 
 
 extern int sys_kill();
@@ -10,11 +11,21 @@ static void task_alarm(timer_t *timer) {
 }
 
 int sys_alarm(int sec) {
+    irqsave_t saved = irqsave();
     task_t *task = running_task();
     if (task->alarm) {
         timer_put(task->alarm); // 取消之前的闹钟
+        task->alarm = NULL;
     }
 
-    task->alarm = timer_add(sec * 1000, task_alarm, NULL, task); // 设置新的闹钟
+    if (sec <= 0) {
+        irqrestore(saved);
+        return 0;
+    }
+
+    u32 max_sec = TIMER_MAX_MS / 1000;
+    u32 expire_ms = ((u32)sec > max_sec) ? TIMER_MAX_MS : ((u32)sec * 1000);
+    task->alarm = timer_add(expire_ms, task_alarm, NULL, task); // 设置新的闹钟
+    irqrestore(saved);
     return 0;
 }

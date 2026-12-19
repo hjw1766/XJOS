@@ -15,9 +15,25 @@ extern u32 jiffy;
 
 static list_t timer_list;
 
-static timer_t *timer_get() {
+static timer_t *timer_get(void) {
     timer_t *timer = (timer_t *)kmalloc(sizeof(timer_t));
+    list_node_init(&timer->node);
     return timer;
+}
+
+static void timer_insert_sorted(timer_t *timer) {
+    assert(timer->node.prev == NULL && timer->node.next == NULL);
+
+    list_node_t *anchor = &timer_list.head;
+    for (list_node_t *ptr = timer_list.head.next; ptr != &timer_list.head; ptr = ptr->next) {
+        timer_t *entry = element_entry(timer_t, node, ptr);
+        if (time_after(entry->expires, timer->expires)) {
+            anchor = ptr;
+            break;
+        }
+    }
+
+    list_insert_before(anchor, &timer->node);
 }
 
 static void timer_cancel(timer_t **slot) {
@@ -32,7 +48,10 @@ static void timer_cancel(timer_t **slot) {
 void timer_put(timer_t *timer) {
     if (!timer)
         return;
-    list_remove(&timer->node);
+    irqsave_t saved = irqsave();
+    if (timer->node.next)
+        list_remove(&timer->node);
+    irqrestore(saved);
     kfree(timer);
 }
 
@@ -40,71 +59,92 @@ void default_timeout(timer_t *timer) {
     task_unblock(timer->task, -ETIME);
 }
 
+u32 timer_ms_to_ticks(u32 expire_ms) {
+    if (expire_ms == 0)
+        return 0;
+    if (expire_ms > TIMER_MAX_MS)
+        expire_ms = TIMER_MAX_MS;
+    assert(jiffy > 0);
+    return (expire_ms - 1) / jiffy + 1;
+}
+
 timer_t *timer_add(u32 expire_ms, handler_t handler, void *arg, struct task_t *task) {
     timer_t *timer = timer_get();
+    irqsave_t saved = irqsave();
     timer->task = task;
     timer->expires = timer_expire_jiffies(expire_ms);
     timer->handler = handler;
     timer->arg = arg;
     timer->active = false;
 
-    list_insert_sort(&timer_list, &timer->node, list_node_offset(timer_t, node, expires));
+    timer_insert_sorted(timer);
+    irqrestore(saved);
 
     return timer;
 }
 
 // 更新定时器超时
 void timer_update(timer_t *timer, u32 expire_ms) {
-    list_remove(&timer->node);
+    irqsave_t saved = irqsave();
+    if (timer->node.next)
+        list_remove(&timer->node);
     timer->expires = timer_expire_jiffies(expire_ms);
-    list_insert_sort(&timer_list, &timer->node, list_node_offset(timer_t, node, expires));
+    timer_insert_sorted(timer);
+    irqrestore(saved);
 }
 
-u32 timer_expires() {
-    if (list_empty(&timer_list)){
-        return EOF;
+u32 timer_expires(void) {
+    irqsave_t saved = irqsave();
+    if (list_empty(&timer_list)) {
+        irqrestore(saved);
+        return (u32)EOF;
     }
 
     timer_t *timer = element_entry(timer_t, node, timer_list.head.next);
-    return timer->expires;
+    u32 expires = timer->expires;
+    irqrestore(saved);
+    return expires;
 }
 
 // 得到超时时间片
-int timer_expire_jiffies(u32 expire_ms) {
-    return jiffies + expire_ms / jiffy;
+u32 timer_expire_jiffies(u32 expire_ms) {
+    return jiffies + timer_ms_to_ticks(expire_ms);
 }
 
 // 判断是否已经超时
 bool timer_is_expires(u32 expires) {
-    return jiffies > expires;
+    return time_after(jiffies, expires);
 }
 
-void timer_init() {
+void timer_init(void) {
     LOGK("timer init...\n");
     list_init(&timer_list);
 }
 
 // 从定时器链表中找到task相关的定时器
 void timer_remove(task_t *task) {
+    irqsave_t saved = irqsave();
     timer_cancel(&task->block_timer);
     task->timer = NULL;
     timer_cancel(&task->alarm);
 
     list_t *list = &timer_list;
-    for(list_node_t *ptr = list->head.next; ptr != &list->head;) {
+    for (list_node_t *ptr = list->head.next; ptr != &list->head;) {
         timer_t *timer = element_entry(timer_t, node, ptr);
         ptr = ptr->next;
         if (timer->task != task)
             continue;
         timer_put(timer);
     }
+    irqrestore(saved);
 }
 
-bool timer_wakeup() {
+bool timer_wakeup(void) {
+    assert(!get_interrupt_state());
     bool woke = false;
     while (!list_empty(&timer_list)) {
         timer_t *timer = element_entry(timer_t, node, timer_list.head.next);
-        if (timer->expires > jiffies) {
+        if (time_before(jiffies, timer->expires)) {
             break;
         }
 
@@ -117,6 +157,8 @@ bool timer_wakeup() {
             timer->task->block_timer = NULL;
         if (timer->task && timer->task->timer == timer)
             timer->task->timer = NULL;
+        if (timer->task && timer->task->alarm == timer)
+            timer->task->alarm = NULL;
 
         // 3.回调
         if (timer->handler) {

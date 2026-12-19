@@ -86,7 +86,7 @@ pci_device_t *pci_find_device_by_class(u32 classcode) { (void)classcode; return 
 void pci_enable_busmastering(pci_device_t *device) { (void)device; }
 u32 pci_inl(u8 bus, u8 dev, u8 func, u8 addr) { (void)bus; (void)dev; (void)func; (void)addr; return 0; }
 
-int timer_expire_jiffies(u32 expire_ms) { return (int)(jiffies + expire_ms / jiffy); }
+u32 timer_expire_jiffies(u32 expire_ms) { return jiffies + (expire_ms ? ((expire_ms - 1) / jiffy + 1) : 0); }
 bool timer_is_expires(u32 expires) { return (int32)(jiffies - expires) > 0; }
 
 timer_t *timer_add(u32 expire_ms, handler_t handler, void *arg, struct task_t *task) {

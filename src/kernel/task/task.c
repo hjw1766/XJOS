@@ -35,10 +35,6 @@ task_t *idle_task;
 static list_t block_list;
 static list_t sleep_list;
 
-// 时间比较宏
-#define time_after(a, b) ((int32)(a) - (int32)(b) > 0)
-#define time_before(a, b) ((int32)(a) - (int32)(b) < 0)
-#define time_after_eq(a, b) ((int32)(a) - (int32)(b) >= 0)
 
 // ----------------------------------------------------------------------------
 // 基础辅助函数
@@ -91,9 +87,14 @@ extern void schedule();
 void task_sleep(u32 ms) {
     // 睡眠必须在关中断下操作，防止竞态
     assert(!get_interrupt_state());
-    
+
+    if (ms == 0)
+        return;
+    if (ms > TIMER_MAX_MS)
+        ms = TIMER_MAX_MS;
+
     task_t *task = running_task();
-    task_block(task, &sleep_list, TASK_SLEEPING, ms);
+    task_block(task, &sleep_list, TASK_SLEEPING, (int)ms);
 }
 
 err_t task_block(task_t *task, list_t *blist, task_state_t state, int timeout_ms) {

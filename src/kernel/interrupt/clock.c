@@ -77,8 +77,10 @@ void clock_handler(int vector) {
         return;
     }
     
-    // 3. decrement current task's remaining ticks
-    task->ticks--;      // time
+    // 3. decrement current task's remaining ticks (clamp at 0 to prevent underflow)
+    if (task->ticks > 0) {
+        task->ticks--;
+    }
     
     // 4. (!!!!) Preemption Check (!!!!)
     // if timeslice zero, OR
@@ -91,8 +93,8 @@ void clock_handler(int vector) {
 extern time_t startup_time;
 
 time_t sys_time() {
-    // (jiffies * JIFFY / 1000) Unix -> nowdays time seconds
-    return startup_time + (jiffies * JIFFY) / 1000;
+    // Use 64-bit arithmetic so jiffies * jiffy does not overflow 32-bit at ~49.7 days.
+    return startup_time + (time_t)(((u64)jiffies * jiffy) / 1000);
 }
 
 

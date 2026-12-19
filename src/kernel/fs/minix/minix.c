@@ -339,22 +339,25 @@ static inode_t *iget(dev_t dev, idx_t nr) {
 
     assert(nr <= desc->inodes);
 
+    idx_t block = inode_block(desc, nr);
+    buffer_t *buf = bread(dev, block);
+    if (!buf)
+        return NULL;
+
+    // Re-check after bread() so concurrent iget() calls never publish duplicate
+    // or half-initialized inodes with op == NULL.
+    inode = find_inode(dev, nr);
+    if (inode) {
+        brelse(buf);
+        inode->count++;
+        inode->atime = sys_time();
+        return fit_inode(inode);
+    }
+
     inode = get_free_inode();
     inode->dev = dev;
     inode->nr = nr;
-    inode->count++;
-
-    // 加入超级块 inode 链表
-    list_push(&super->inode_list, &inode->node);
-
-    idx_t block = inode_block(desc, inode->nr);
-    buffer_t *buf = bread(inode->dev, block);
-    if (!buf) {
-        inode->count--;
-        list_remove(&inode->node);
-        return NULL;
-    }
-
+    inode->count = 1;
     inode->buf = buf;
 
     // 将缓冲视为一个 inode 描述符数组，获取对应的指针；
@@ -376,6 +379,9 @@ static inode_t *iget(dev_t dev, idx_t nr) {
 
     inode->type = FS_TYPE_MINIX;
     inode->op = fs_get_op(FS_TYPE_MINIX);
+
+    // 加入超级块 inode 链表（全部字段初始化完毕后再发布）
+    list_push(&super->inode_list, &inode->node);
 
     return fit_inode(inode);
 }

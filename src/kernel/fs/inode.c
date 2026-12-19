@@ -26,8 +26,10 @@ inode_t *try_get_free_inode(void) {
     // inode_table[0] is reserved as the bootstrap root placeholder.
     for (size_t i = 1; i < INODE_NR; i++) {
         inode_t *inode = &inode_table[i];
-        if (inode->type == FS_TYPE_NONE && !inode->count)
+        if (inode->type == FS_TYPE_NONE && !inode->count) {
+            mutex_init(&inode->lock);
             return inode;
+        }
     }
 
     return NULL;
@@ -51,6 +53,8 @@ void put_free_inode(inode_t *inode) {
     inode->super = NULL;
     inode->op = NULL;
     inode->type = FS_TYPE_NONE;
+    inode->mode = 0;
+    mutex_init(&inode->lock);
 }
 
 

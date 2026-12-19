@@ -43,6 +43,7 @@ static err_t pipe_open(inode_t **result) {
         .op = fs_get_op(FS_TYPE_PIPE),
         .count = 1,  // construction reference, transferred to the read file
     };
+    mutex_init(&inode->lock);
     *result = inode;
     return EOK;
 }

@@ -2,7 +2,7 @@
 #include <hardware/io.h>
 #include <xjos/assert.h>
 #include <xjos/debug.h>
-#include <xjos/task.h>
+#include <xjos/wait.h>
 #include <xjos/fifo.h>
 #include <drivers/device.h>
 #include <xjos/errno.h>
@@ -19,7 +19,7 @@
 #define KEYBOARD_CMD_LED 0xED // set LED status
 #define KEYBOARD_CMD_ACK 0xFA // ACK
 
-static task_t *waiter;  // wait task
+static wait_queue_t readers;
 
 #define BUFFER_SIZE 64
 static char buffer[BUFFER_SIZE];
@@ -347,48 +347,37 @@ void keyboard_handler(int vector) {
         return;
 
     fifo_put(&fifo, ch);
-    if (waiter != NULL) {
-        task_unblock(waiter, EOK);
-        waiter = NULL;
-    }
+    wait_queue_wake_one(&readers, EOK);
 }
 
+static int keyboard_read(char *buf, u32 count) {
+    if (!count)
+        return 0;
 
-u32 keyboard_read(void *dev, char *buffer, u32 count) {
-    int nr = 0;
-    while (nr < count) {
-        irqsave_t intr = irqsave();
-
-        while (fifo_empty(&fifo)) {
-            waiter = running_task();
-            task_block(waiter, NULL, TASK_BLOCKED, TIMELESS);
-
-            task_t *current = running_task();
-            // check signal
-            if (current->signal & ~current->blocked) {
-                irqrestore(intr);
-                return nr > 0 ? nr : -EINTR; // if already read some data, return the count, otherwise return -EINTR
-            }
+    irqsave_t intr = irqsave();
+    while (fifo_empty(&fifo)) {
+        err_t rc = wait_queue_sleep_locked(&readers, WAIT_INTERRUPTIBLE, TIMELESS);
+        if (rc < EOK) {
+            irqrestore(intr);
+            return rc;
         }
-        buffer[nr++] = fifo_get(&fifo);
-
-        irqrestore(intr);
-
-        if (fifo_empty(&fifo))
-            break; // no more data, return what we have read so far
     }
-    return nr;
-}
 
+    u32 nr = 0;
+    while (nr < count && !fifo_empty(&fifo))
+        buf[nr++] = fifo_get(&fifo);
+    if (!fifo_empty(&fifo))
+        wait_queue_wake_one(&readers, EOK);
+    irqrestore(intr);
+    return (int)nr;
+}
 
 int keyboard_wrapper(void *dev, void *buf, size_t count, idx_t idx, int flags) {
     (void)dev;
     (void)idx;
     (void)flags;
 
-    char *buffer = (char*)buf;
-
-    return (int)keyboard_read(dev, buffer, count);
+    return keyboard_read(buf, count);
 }
 
 
@@ -399,7 +388,7 @@ void keyboard_init() {
     extcode_state = false;
 
     fifo_init(&fifo, buffer, BUFFER_SIZE);
-    waiter = NULL;
+    wait_queue_init(&readers);
     
     set_leds();
 

@@ -52,8 +52,7 @@ int tty_rx_notify(char *ch, bool ctrl, bool shift, bool alt) {
         case 'C':
             LOGK("CTRL + C Pressed, sending SIGINT to process group %d\n", tty->pgid);
             tty_intr();
-            *ch = '\0'; // 将输入字符置为0，表示已处理
-            return 0;
+            return 1; // Consumed by the TTY. Never enqueue a synthetic NUL.
         case 'l':
         case 'L':
             device_write(tty->wdev, "\x1b[2J\x1b[0;0H\r", 12, 0, 0);

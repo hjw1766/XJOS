@@ -22,10 +22,6 @@
 #include <xjos/timer.h>
 #include "../src/kernel/driver/ide_internal.h"
 
-extern void device_init(void);
-extern void floppy_init(void);
-extern void sb16_init(void);
-
 static noreturn void finish(int status) {
     __asm__ volatile("int $0x80" : : "a"(1), "b"(status));
     __builtin_unreachable();
@@ -810,6 +806,9 @@ static void test_floppy_and_sb16_suite(void) {
     memset(fbuf, 0, sizeof(fbuf));
     CHECK(device_read(fdev->dev, fbuf, 2, 36, 0) == EOK && memcmp(fbuf, fwbuf, 2 * SECTOR_SIZE) == 0);
     CHECK(device_read(fdev->dev, fbuf, 0, 0, 0) == -EINVAL && device_read(fdev->dev, fbuf, 1, 2880, 0) == -EINVAL);
+    CHECK(device_ioctl(fdev->dev, DEV_CMD_SECTOR_START, NULL, 0) == 0);
+    CHECK(device_ioctl(fdev->dev, DEV_CMD_SECTOR_SIZE, NULL, 0) == 2880);
+    CHECK(device_ioctl(fdev->dev, 9999, NULL, 0) == -EINVAL);
     fire_all_sim_timers();
     CHECK(active_timer_count == 0);
 
@@ -838,6 +837,7 @@ static void test_floppy_and_sb16_suite(void) {
 
     sb_fault = SB_F_DELAYED_IRQ;
     CHECK(device_write(sdev->dev, pcm, 512, 0, 0) == 512 && !dma_unmasked[5]);
+    CHECK(device_ioctl(sdev->dev, 9999, NULL, 0) == -EINVAL);
     CHECK(device_ioctl(sdev->dev, SB16_CMD_OFF, 0, 0) == EOK);
 }
 
@@ -845,6 +845,11 @@ static int blk_exec_log[16], blk_exec_cnt = 0;
 static bool blk_fail_offset_30 = false;
 static device_t *blk_dev_ptr = NULL;
 static request_t fake_reqs[4];
+
+static int fake_blk_ioctl(void *dev, int cmd, void *args, int flags) {
+    (void)dev; (void)cmd; (void)args; (void)flags;
+    return -EINVAL;
+}
 
 static int fake_blk_read(void *dev, void *buf, size_t count, idx_t idx, int flags) {
     (void)dev; (void)buf; (void)count; (void)flags;
@@ -873,8 +878,12 @@ static int fake_blk_read(void *dev, void *buf, size_t count, idx_t idx, int flag
 static void test_block_request_queue(void) {
     active_hw = HW_NONE;
     device_init();
+    static const device_ops_t fake_blk_ops = {
+        .ioctl = fake_blk_ioctl,
+        .read = fake_blk_read,
+    };
     dev_t d = device_install(DEV_BLOCK, DEV_RAMDISK, (void *)1, "tmd", 0,
-                             &(device_ops_t){ NULL, fake_blk_read, NULL });
+                             &fake_blk_ops);
     blk_dev_ptr = device_get(d);
 
     blk_exec_cnt = 0;

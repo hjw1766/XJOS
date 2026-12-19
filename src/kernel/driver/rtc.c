@@ -39,10 +39,10 @@ void cmos_write(u8 addr, u8 data) {
 }
 
 
-extern void start_beep();
+extern void start_beep(void);
 
 
-void rtc_handler(int vector) {
+static void rtc_handler(int vector) {
     // rtc int
     assert(vector == 0x28);
 
@@ -99,7 +99,7 @@ void set_alarm(u32 secs) {
 }
 
 
-void rtc_init() {
+void rtc_init(void) {
 
     // open alarm int
     // cmos_write(CMOS_B, 0b01000010);

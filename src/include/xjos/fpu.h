@@ -37,9 +37,10 @@ typedef struct fpu_t {
     u8 regs[80];
 } _packed fpu_t;
 
-bool fpu_check();
+bool fpu_check(void);
 void fpu_disable(task_t *task);
 void fpu_enable(task_t *task);
+void fpu_init(void);
 
 
 

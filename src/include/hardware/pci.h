@@ -88,6 +88,7 @@ const char *pci_classname(u32 classcode);
 pci_device_t *pci_find_device(u16 vendorid, u16 deviceid);
 pci_device_t *pci_find_device_by_class(u32 classcode);
 void pci_enable_busmastering(pci_device_t *device);
+void pci_init(void);
 
 
 

@@ -2,7 +2,7 @@
 
 
 // Check if the CPU supports the CPUID instruction
-bool cpu_check_cpuid() {
+bool cpu_check_cpuid(void) {
     bool ret;
 
     asm volatile (

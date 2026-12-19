@@ -3,21 +3,17 @@
 #include <xjos/stdio.h>
 #include <xjos/interrupt.h>
 #include <fs/buffer.h>
+#include <drivers/device.h>
+#include <xjos/tty.h>
+#include <hardware/ide.h>
+#include <hardware/sb16.h>
 
 
 extern int sys_execve(char *filename, char *argv[], char *envp[]);
 extern void init_user_thread();
 
 // 子系统
-extern void serial_init();
-extern void keyboard_init();
 extern void time_init();
-extern void tty_init();
-
-extern void ramdisk_init();
-extern void ide_init();
-extern void floppy_init();
-extern void sb16_init();
 extern void e1000_init();
 
 extern void buffer_init();

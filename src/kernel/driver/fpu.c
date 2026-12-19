@@ -13,7 +13,7 @@
 task_t *last_fpu_task = NULL;
 static bool cr0_ts_set = false;
 
-static u32 cr0_read() {
+static u32 cr0_read(void) {
     u32 cr0;
     asm volatile("movl %%cr0, %%eax\n" : "=a"(cr0));
     return cr0;
@@ -23,7 +23,7 @@ static void cr0_write(u32 cr0) {
     asm volatile("movl %%eax, %%cr0\n" : : "a"(cr0));
 }
 
-static void fpu_set_ts() {
+static void fpu_set_ts(void) {
     if (cr0_ts_set)
         return;
 
@@ -38,7 +38,7 @@ static void fpu_set_ts() {
     cr0_ts_set = true;
 }
 
-static void fpu_clear_ts() {
+static void fpu_clear_ts(void) {
     if (!cr0_ts_set)
         return;
 
@@ -46,7 +46,7 @@ static void fpu_clear_ts() {
     cr0_ts_set = false;
 }
 
-bool fpu_check() {
+bool fpu_check(void) {
     cpu_version_t ver;
     cpu_version(&ver);
     if (!ver.FPU)
@@ -109,7 +109,7 @@ void fpu_disable(task_t *task) {
     fpu_set_ts();
 }
 
-void fpu_handler(int vector) {
+static void fpu_handler(int vector) {
     LOGK("fpu handler...\n");
     assert(vector == INTR_NM);
     task_t *task = running_task();
@@ -118,7 +118,7 @@ void fpu_handler(int vector) {
     fpu_enable(task);
 }
 
-void fpu_init() {
+void fpu_init(void) {
     LOGK("fpu init...\n");
 
     bool exist = fpu_check();

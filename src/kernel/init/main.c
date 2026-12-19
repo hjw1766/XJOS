@@ -5,13 +5,9 @@ extern void memory_map_init();
 extern void mapping_init();
 extern void arena_init();
 extern void file_init();
-extern void device_init();
 extern void task_init();
 extern void syscall_init();
 extern void tss_init();
-extern void fpu_init();
-extern void pci_init();
-extern void console_init();
 
 extern void pbuf_init();
 extern void netif_init();
@@ -27,6 +23,10 @@ extern void pkt_init();
 extern void raw_init();
 
 #include <xjos/interrupt.h>
+#include <drivers/device.h>
+#include <drivers/console.h>
+#include <xjos/fpu.h>
+#include <hardware/pci.h>
 
 
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)

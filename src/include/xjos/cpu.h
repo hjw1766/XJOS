@@ -100,7 +100,7 @@ typedef struct cpu_version_t {
     u8 PBE : 1;      // 31 Pend. Brk. EN.
 } _packed cpu_version_t;
 
-bool cpu_check_cpuid();
+bool cpu_check_cpuid(void);
 void cpu_vendor_id(cpu_vendor_t *item);
 void cpu_version(cpu_version_t *ver);
 

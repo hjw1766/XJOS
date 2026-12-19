@@ -274,7 +274,7 @@ void pci_enable_busmastering(pci_device_t *device) {
     pci_outl(device->bus, device->dev, device->func, PCI_CONF_COMMAND, data);
 }
 
-static void pci_enum_device() {
+static void pci_enum_device(void) {
     for (int bus = 0; bus < 256; bus++) {
         for (int dev = 0; dev < 32; dev++) {
             pci_check_device(bus, dev);
@@ -282,7 +282,7 @@ static void pci_enum_device() {
     }
 }
 
-void pci_init() {
+void pci_init(void) {
     list_init(&pci_device_list);
     pci_enum_device();
 }

@@ -166,6 +166,8 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
 
 # Target-specific compile flags to enforce kernel/user separation
 $(BUILD_DIR)/kernel/%.o: CFLAGS += -D__KERNEL__
+# Enforce strict function-pointer and prototype checking across all drivers
+$(BUILD_DIR)/kernel/driver/%.o: CFLAGS += -Wcast-function-type -Wmissing-prototypes -Wold-style-definition -Wreturn-type
 $(BUILD_DIR)/user/%.o: CFLAGS += -D__USER__
 $(BUILD_DIR)/libs/libc/%.o: CFLAGS += -D__USER__
 $(BUILD_DIR)/libs/common/%.o: CFLAGS += -D__USER__

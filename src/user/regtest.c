@@ -867,6 +867,10 @@ int main(int argc, char **argv, char **envp) {
         extern int run_devhw_tests(void);
         return run_devhw_tests();
     }
+    if (strcmp(argv[1], "sched") == 0) {
+        extern int run_sched_tests(void);
+        return run_sched_tests();
+    }
 #endif
 
     if (strcmp(argv[1], "proc") == 0) {

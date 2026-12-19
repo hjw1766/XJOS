@@ -16,6 +16,7 @@ test/
 !tools/irqcheck.py
 !tools/waitcheck.py
 !tools/iocheck.py
+!tools/schedcheck.py
 note/
 *.sh
 *.json

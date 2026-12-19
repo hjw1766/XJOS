@@ -71,6 +71,10 @@ irqcheck: selftest-image
 iocheck: selftest-image
 	@python3 tools/iocheck.py --build $(IRQTEST_BUILD_DIR)
 
+.PHONY: schedcheck
+schedcheck: sched-host-test selftest-image
+	@python3 tools/schedcheck.py --build $(IRQTEST_BUILD_DIR)
+
 # Both image recipes use /dev/loop0 and /mnt.
 .NOTPARALLEL: regression
 .PHONY: regression
@@ -141,3 +145,14 @@ minix-bmap-test: tools/minix_bmap_test.c src/kernel/fs/minix/minix.c \
 		-I$(SRC_DIR)/include -I$(SRC_DIR)/kernel/fs/minix -DXJOS -D__KERNEL__ $^ -o $(BUILD_DIR)/minix-bmap-test
 	@timeout 5 $(BUILD_DIR)/minix-bmap-test
 	@echo "PASS [minix-bmap-test]: L1/L2 indirect init, bread rollback, re-entry, 2-task concurrent extend and ENOSPC"
+
+.PHONY: sched-host-test
+sched-host-test: tools/sched_host_test.c \
+                 $(BUILD_DIR)/kernel/task/sched.o \
+                 $(BUILD_DIR)/kernel/lib/rbtree.o \
+                 $(BUILD_DIR)/kernel/time/timer.o \
+                 $(BUILD_DIR)/kernel/common/string.o
+	@$(CC) -m32 -ffreestanding -nostdlib -static -fno-pie -no-pie -fno-stack-protector \
+		-I$(SRC_DIR)/include -D__KERNEL__ $^ $(LIBGCC) -o $(BUILD_DIR)/sched-host-test
+	@timeout 5 $(BUILD_DIR)/sched-host-test
+	@echo "PASS [sched-host-test]: rbtree invariants, timer wrap-around/rounding, CFS precision and accounting"

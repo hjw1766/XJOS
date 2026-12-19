@@ -80,7 +80,7 @@ void flush_tlb(u32 vaddr);
 
 // vaddr <-> paddr
 err_t link_page(u32 vaddr);
-void unlink_page(u32 vaddr);
+
 
 // 映射物理内存页
 err_t map_page(u32 vaddr, u32 paddr);

@@ -44,6 +44,7 @@ static bool is_kernel_vaddr(u32 vaddr) {
 #define PAGE(idx) ((u32)(idx) << 12)                    // page start address
 #define ASSERT_PAGE(addr) assert((addr & 0xfff) == 0)   // once page start address
 
+#define COPY_WINDOW 0xFF800000
 #define PDE_MASK 0XFFC00000     // ->pde
 
 // kernel page directory
@@ -297,6 +298,7 @@ static page_entry_t *get_pte(u32 vaddr, bool create) {
             return NULL;        // out of physical memory
         entry_init(entry, IDX(page));
         entry->user = is_user_vaddr(vaddr);
+        flush_tlb((u32)table);
         memset(table, 0, PAGE_SIZE);
     }
 
@@ -328,12 +330,15 @@ page_entry_t *get_entry_private(u32 vaddr, bool create) {
         if (memory_map[dentry->index] > 1) {
             page_entry_t *table = (page_entry_t *)(PDE_MASK | (didx << 12));
             u32 paddr = copy_page((u32)table);
+            if (paddr == EOF)
+                return NULL;
             memory_map[dentry->index]--;
             dentry->index = IDX(paddr);
         }
 
         dentry->write = true;
         flush_tlb((u32)(PDE_MASK | (didx << 12)));
+        flush_tlb(vaddr);
     }
 
     return get_entry(vaddr, create);
@@ -399,6 +404,12 @@ void mapping_init() {
             tentry->user = 0;   // user can not touch kernel pages
         }
     }
+
+    // One supervisor-only scratch table shared by all address spaces.
+    // copy_page runs without sleeping on this single CPU.
+    u32 scratch = alloc_kpage(1);
+    memset((void *)scratch, 0, PAGE_SIZE);
+    entry_init(&pde[DIDX(COPY_WINDOW)], IDX(scratch));
 
     // pde[1023] -> page directory, we can access all page table
     page_entry_t *entry = &pde[1023];
@@ -481,6 +492,21 @@ void free_kpage(u32 vaddr, u32 count) {
 }
 
 
+// A table can be reclaimed only after it is private and all entries are absent.
+static void drop_empty_table(u32 addr) {
+    page_entry_t *dir = &get_pde()[DIDX(addr)];
+    if (!is_user_vaddr(addr) || !dir->present || !dir->write)
+        return;
+    page_entry_t *pt = get_pte(addr, false);
+    for (u32 i = 0; i < 1024; ++i)
+        if (pt[i].present)
+            return;
+    u32 frame = PAGE(dir->index);
+    *dir = (page_entry_t){0};
+    flush_tlb((u32)pt);
+    put_page(frame);
+}
+
 err_t link_page(u32 vaddr) {
     ASSERT_PAGE(vaddr);
 
@@ -495,6 +521,7 @@ err_t link_page(u32 vaddr) {
 
     u32 paddr = get_page();     // data page
     if (paddr == EOF) {
+        drop_empty_table(vaddr);
         LOGK("link_page: no free page for 0x%p\n", vaddr);
         return -ENOMEM;
     }
@@ -503,40 +530,39 @@ err_t link_page(u32 vaddr) {
     entry->user = is_user_vaddr(vaddr);
     flush_tlb(vaddr);
 
+    if (entry->user)
+        memset((void *)vaddr, 0, PAGE_SIZE);
     MM_TRACEK("Link from 0x%p to 0x%p\n", vaddr, paddr);
     return EOK;
 }
 
 
-void unlink_page(u32 vaddr) {
-    ASSERT_PAGE(vaddr);
-
-    page_entry_t *pde = get_pde();
-    page_entry_t *entry = &pde[DIDX(vaddr)];
-    if (!entry->present)    // check page table present
-        return;
-    
-    entry = get_entry_private(vaddr, false);
-    if (!entry)
-        return;
-    u32 index = IDX(vaddr);
-
-    if (!entry->present) {
-        return;
+// Make all affected page tables writable before clearing the first mapping.
+// On OOM the original mappings and virtual allocation bitmap stay intact.
+static err_t prepare_unmap(u32 begin, u32 end) {
+    for (u32 addr = begin; addr < end; addr = (addr & ~0x3fffffu) + 0x400000u) {
+        if (get_pde()[DIDX(addr)].present && !get_entry_private(addr, false))
+            return -ENOMEM;
     }
-
-    entry->present = false;
-
-    // dont free page table, local theory
-    u32 paddr = PAGE(entry->index);
-
-    // ref count maybe > 1
-    // if (memory_map[entry->index] == 1) 
-    put_page(paddr);
-
-    flush_tlb(vaddr);
+    return EOK;
 }
 
+static void unlink_range(u32 begin, u32 end) {
+    for (u32 addr = begin; addr < end; addr += PAGE_SIZE) {
+        page_entry_t *pte = get_entry(addr, false);
+        if (!pte)
+            continue;
+        assert(get_pde()[DIDX(addr)].write);
+        if (pte->present) {
+            u32 frame = PAGE(pte->index);
+            *pte = (page_entry_t){0};
+            flush_tlb(addr);
+            put_page(frame);
+        }
+        if (addr + PAGE_SIZE == end || TIDX(addr) == 1023)
+            drop_empty_table(addr);
+    }
+}
 
 err_t map_page(u32 vaddr, u32 paddr) {
     ASSERT_PAGE(vaddr);
@@ -580,7 +606,7 @@ err_t map_area(u32 paddr, u32 size) {
 // copy one page to a freshly allocated frame, return its paddr or EOF.
 // the source is a virtual address, the destination is reached through a fixmap
 // window so no user (and no physical 0) address is ever touched.
-#define COPY_WINDOW 0xFF800000
+
 
 static u32 copy_page(u32 src_vaddr) {
     u32 paddr = get_page();
@@ -698,6 +724,8 @@ page_entry_t *copy_pde() {
     if (!new_pde_addr)
         return NULL;
 
+    // At most one reference per process for each anonymous frame.
+    _Static_assert(TASK_NR < 255, "revisit frame refcounts before raising TASK_NR");
     page_entry_t *pde = (page_entry_t *)task->pde;
     page_entry_t *dentry = NULL;
     page_entry_t *entry = NULL;
@@ -749,7 +777,8 @@ int sys_brk(void *addr) {
     u32 brk = (u32)addr;
     task_t *task = running_task();
 
-    ASSERT_PAGE(brk);
+    if (brk & (PAGE_SIZE - 1))
+        return -EINVAL;
 
     if (task->uid == KERNEL_USER)
         return -EPERM;
@@ -759,9 +788,9 @@ int sys_brk(void *addr) {
 
     // if brk < old_brk, need free page
     if (old_brk > brk) {
-        for (u32 page = brk; page < old_brk; page += PAGE_SIZE) {
-            unlink_page(page);
-        }
+        if (prepare_unmap(brk, old_brk) < 0)
+            return -ENOMEM;
+        unlink_range(brk, old_brk);
     } else if (div_round_up(brk - old_brk, PAGE_SIZE) > free_pages) {
         return -ENOMEM;
     }
@@ -770,26 +799,32 @@ int sys_brk(void *addr) {
     return 0;
 }
 
+#ifdef XJOS_KERNEL_SELFTEST
+#include <xjos/wait_test.h>
+static task_t *fail_second_map;
+#endif
+
 // map count pages at vaddr, roll the partial mapping back on failure
 static err_t mmap_pages(task_t *task, u32 vaddr, u32 count, int prot, int flags) {
     for (u32 i = 0; i < count; i++) {
         u32 page = vaddr + i * PAGE_SIZE;
-        err_t err = link_page(page);
+        err_t err;
+#ifdef XJOS_KERNEL_SELFTEST
+        if (task == fail_second_map && i == 1)
+            err = -ENOMEM;
+        else
+#endif
+            err = link_page(page);
         if (err < 0) {
-            for (u32 j = 0; j < i; j++) {
-                u32 done = vaddr + j * PAGE_SIZE;
-                unlink_page(done);
-                bitmap_set(task->vmap, IDX(done), false);
-            }
+            unlink_range(vaddr, page);
+            for (u32 j = 0; j < count; ++j)
+                bitmap_set(task->vmap, IDX(vaddr) + j, false);
             return err;
         }
 
-        memset((void *)page, 0, PAGE_SIZE);
         bitmap_set(task->vmap, IDX(page), true);
-
-        page_entry_t *entry = get_entry_private(page, false);
-        if (!entry)
-            continue;
+        page_entry_t *entry = get_entry(page, false);
+        assert(entry && entry->present);
         entry->user = true;
         entry->write = false;
         entry->readonly = true;
@@ -810,7 +845,7 @@ static err_t mmap_pages(task_t *task, u32 vaddr, u32 count, int prot, int flags)
 }
 
 void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    if (!length || (length & 0xfff) || ((u32)addr & 0xfff))
+    if (!length || length > USER_MMAP_SIZE || (length & 0xfff) || ((u32)addr & 0xfff))
         return (void *)-EINVAL;
 
     u32 count = div_round_up(length, PAGE_SIZE);
@@ -822,10 +857,13 @@ void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t off
         vaddr = scan_page(task->vmap, count);
         if (vaddr == EOF)
             return (void *)-ENOMEM;
+    } else {
+        if (vaddr < USER_MMAP_ADDR || vaddr > USER_MMAP_LIMIT - length)
+            return (void *)-EINVAL;
+        for (u32 i = 0; i < count; ++i)
+            if (bitmap_test(task->vmap, IDX(vaddr) + i))
+                return (void *)-EEXIST;
     }
-
-    if (vaddr < USER_MMAP_ADDR || vaddr + count * PAGE_SIZE > USER_MMAP_LIMIT)
-        return (void *)-EINVAL;
 
     err_t err = mmap_pages(task, vaddr, count, prot, flags);
     if (err < 0)
@@ -845,23 +883,39 @@ void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t off
 int sys_munmap(void *addr, size_t length) {
     u32 vaddr = (u32)addr;
 
-    if (!length || (length & 0xfff) || (vaddr & 0xfff))
+    if (!length || length > USER_MMAP_SIZE || (length & 0xfff) || (vaddr & 0xfff))
         return -EINVAL;
 
     u32 count = div_round_up(length, PAGE_SIZE);
-    if (vaddr < USER_MMAP_ADDR || vaddr + count * PAGE_SIZE > USER_MMAP_LIMIT)
+    if (vaddr < USER_MMAP_ADDR || vaddr > USER_MMAP_LIMIT - length)
         return -EINVAL;
 
     task_t *task = running_task();
-    for (u32 i = 0; i < count; i++) {
-        u32 page = vaddr + i * PAGE_SIZE;
-        unlink_page(page);
-        bitmap_set(task->vmap, IDX(page), false);
-    }
+    if (prepare_unmap(vaddr, vaddr + length) < 0)
+        return -ENOMEM;
+    unlink_range(vaddr, vaddr + length);
+    for (u32 i = 0; i < count; ++i)
+        bitmap_set(task->vmap, IDX(vaddr) + i, false);
 
     return 0;
 }
 
+
+#ifdef XJOS_KERNEL_SELFTEST
+int memory_test_rollback(void) {
+    task_t *task = running_task();
+    u32 before = free_pages;
+    fail_second_map = task;
+    void *ptr = sys_mmap(NULL, PAGE_SIZE * 3, PROT_WRITE, MAP_PRIVATE, EOF, 0);
+    fail_second_map = NULL;
+    if (ptr != (void *)-ENOMEM || free_pages != before)
+        return -EIO;
+    for (u32 i = 0; i < 3; ++i)
+        if (bitmap_test(task->vmap, IDX(USER_MMAP_ADDR) + i))
+            return -EIO;
+    return EOK;
+}
+#endif
 
 /* 页表写时拷贝
 * @param vaddr 访问的虚拟地址

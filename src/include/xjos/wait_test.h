@@ -27,12 +27,14 @@ enum {
     TEST_SCHED_VERIFY = 96,
     TEST_SCHED_KERNEL_CORE,
     TEST_SCHED_JIFFIES,
+    TEST_VM_ROLLBACK,
     TEST_SCHED_NICE_BASE = 128, // + (nice - NICE_MIN), 40 slots [128..167]
     TEST_SCHED_STAT_BASE = 192, // + pid, 64 slots [192..255]
     TEST_FORK_FAIL_BASE = 256,  // + step [0..6] one-shot fork fault injection
 };
 
 #ifdef __KERNEL__
+int memory_test_rollback(void);
 int wait_test_command(u32 cmd);
 int keyboard_test_readers(void);
 int serial_test_status(u32 cmd);

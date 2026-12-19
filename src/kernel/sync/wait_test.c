@@ -193,6 +193,8 @@ int wait_test_command(u32 cmd) {
         return serial_test_status(cmd);
     case TEST_WAIT_CORE:
         return test_core();
+    case TEST_VM_ROLLBACK:
+        return memory_test_rollback();
     case TEST_WAIT_JOIN:
         return wait_queue_sleep_locked(&queue, WAIT_UNINTERRUPTIBLE, 3000);
     case TEST_WAIT_COUNT:

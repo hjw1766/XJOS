@@ -362,6 +362,35 @@ static void case_lifecycle_resources(void) {
     report("sched_lifecycle_resources", ok, msg);
 }
 
+static bool vm_recycle(void) {
+    const int rw = PROT_READ | PROT_WRITE;
+    if (test_cmd(TEST_VM_ROLLBACK) || brk((void *)1) != -EINVAL ||
+        munmap((void *)0xfffff000u, 8192) != -EINVAL)
+        return false;
+    char *p = mmap(NULL, 4096, rw, MAP_PRIVATE, EOF, 0);
+    if ((int)p < 0 || *p)
+        return false;
+    p[0] = 37;
+    if ((int)mmap(p, 4096, rw, MAP_PRIVATE, EOF, 0) != -EEXIST || p[0] != 37)
+        return false;
+    // Cross a PDE boundary, then split and reclaim both page tables.
+    char *q = mmap((void *)0x087ff000, 8192, rw, MAP_SHARED, EOF, 0);
+    if ((int)q < 0)
+        return false;
+    pid_t child = fork();
+    if (child == 0) {
+        p[0] = 51;
+        q[4096] = 64;
+        exit(p[0] == 51 && !munmap(q, 8192) ? 0 : 1);
+    }
+    int status = -1;
+    if (child < 0 || waitpid(child, &status) != child || status ||
+        p[0] != 37 || q[4096] != 64 || munmap(q, 8192) || munmap(p, 4096))
+        return false;
+    char *again = mmap(NULL, 4096, rw, MAP_PRIVATE, EOF, 0);
+    return again == p && !again[0] && !munmap(again, 4096);
+}
+
 int run_sched_tests(void) {
     pass_cnt = 0;
     fail_cnt = 0;
@@ -373,6 +402,7 @@ int run_sched_tests(void) {
     case_nice_priority();
     case_fork_exit_recycle();
     case_lifecycle_resources();
+    report("vm_recycle", vm_recycle(), "rollback_overlap_cow_shared_remap");
     printf("@@SUITE_SUMMARY:sched:%d:%d@@\n", pass_cnt, fail_cnt);
     return fail_cnt ? 1 : 0;
 }

@@ -15,6 +15,7 @@ test/
 !tools/test_harness_selftest.py
 !tools/irqcheck.py
 !tools/waitcheck.py
+!tools/iocheck.py
 note/
 *.sh
 *.json

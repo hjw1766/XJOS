@@ -99,7 +99,12 @@ void task_sleep(u32 ms) {
 
 err_t task_block(task_t *task, list_t *blist, task_state_t state, int timeout_ms) {
     assert(!get_interrupt_state());
-    assert(task->state != TASK_DIED);
+    assert(task == running_task());
+    assert(task != idle_task);
+    assert(task->state == TASK_RUNNING);
+    assert(!(task->flags & TASK_ON_RQ));
+    assert(state == TASK_BLOCKED || state == TASK_SLEEPING ||
+           state == TASK_WAITING || state == TASK_INTERRUPTIBLE);
     if (!blist) blist = &block_list;
     task->wait_result = EOK;
     list_push(blist, &task->node);
@@ -120,7 +125,12 @@ err_t task_block(task_t *task, list_t *blist, task_state_t state, int timeout_ms
 
 void task_unblock(task_t *task, int reason) {
     assert(!get_interrupt_state());
-    assert(task->state != TASK_DIED);
+    assert(task != NULL);
+    assert(task != idle_task);
+    assert(task->magic == XJOS_MAGIC);
+    assert(!(task->flags & TASK_ON_RQ));
+    assert(task->state == TASK_BLOCKED || task->state == TASK_SLEEPING ||
+           task->state == TASK_WAITING || task->state == TASK_INTERRUPTIBLE);
     if (task->node.next) list_remove(&task->node);
 
     if (task->timer) {
@@ -137,8 +147,6 @@ void task_unblock(task_t *task, int reason) {
     task->state = TASK_READY;
 
     // the sleeper-fairness bonus is applied once, inside sched_wakeup_task()
-
-    assert(task->state != TASK_RUNNING);
     sched_wakeup_task(task);
 }
 
@@ -225,7 +233,7 @@ pid_t task_fork() {
     child->state = TASK_READY;
     child->exit_status = 0;
     child->wait_result = EOK;
-    child->flags &= ~TASK_EXITING;
+    child->flags &= ~(TASK_EXITING | TASK_ON_RQ);
     child->block_timer = NULL;
     child->timer = NULL;
     child->alarm = NULL;
@@ -251,7 +259,8 @@ pid_t task_fork() {
 
     // 3. 调度初始化
     child->vruntime = sched_get_min_vruntime();
-    child->ticks = child->weight; 
+    child->sched_slice = 0;
+    child->ticks = 0;
 
     list_init(&child->children);
     list_node_init(&child->sibling);
@@ -406,7 +415,9 @@ static task_t *task_create(target_t target, const char *name, int nice, u32 uid)
     task->stack = (u32 *)frame;
 
     if (strcmp(name, "idle") != 0) {
+        irqsave_t saved = irqsave();
         sched_enqueue_task(task);
+        irqrestore(saved);
     }
 
     return task;
@@ -568,6 +579,7 @@ found:
     pid_t ret = child->pid;
 
     // 彻底销毁子进程 PCB 与内核栈
+    assert(!(child->flags & TASK_ON_RQ));
     tasks_table[child->pid] = NULL;
     list_remove(&child->sibling);
     free_kpage((u32)child, 1);
@@ -645,17 +657,20 @@ extern void sync_thread();
 
 // 修复启动时的崩溃：初始化 0号任务 (Boot Task)
 static void task_setup() {
-    // 1. 获取当前(Boot)任务的 PCB 地址
-    // Loader 阶段的栈通常设在 0xf000 (或其他页对齐地址)，所以可以直接用 running_task 获取
+    // 1. 获取当前(Boot)任务的 PCB 地址 (位于 boot 栈页底，仅清零 PCB 区域，不触及当前栈帧)
     task_t *task = running_task();
-    
-    // 2. 初始化 Magic，防止 schedule 检查 assert 失败
-    task->magic = XJOS_MAGIC;
-    
-    // 3. 标记为活跃，防止被清理
+    assert((u32)&task > (u32)task + sizeof(task_t));
+    memset(task, 0, sizeof(task_t));
+
+    // 2. 显式初始化 Boot 任务字段，避免依赖未清零的物理内存
+    task->state = TASK_INIT;
+    task->nice = NICE_DEFAULT;
+    task->weight = sched_nice_to_weight(NICE_DEFAULT);
+    task->sched_slice = jiffy;
     task->ticks = 1;
-    
-    // 4. 清空任务表
+    task->magic = XJOS_MAGIC;
+
+    // 3. 清空任务表
     memset(tasks_table, 0, sizeof(tasks_table));
 }
 

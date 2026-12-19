@@ -12,8 +12,8 @@
 // === Internal CFS Ready Queue ===
 static rb_root_t cfs_ready_root = RB_ROOT; // rbtree root
 static u32 cfs_task_count = 0; // ready task count
-static u64 cfs_min_vruntime = 0ULL; // min vruntime in tree
-static u32 cfs_total_weight = 0; // total weight
+static u64 cfs_min_vruntime = 0ULL; // monotonic min vruntime floor (ns)
+static u32 cfs_total_weight = 0; // total weight of ready tasks in tree
 
 // === External Dependencies (from task.c) ===
 extern task_t *idle_task;
@@ -40,7 +40,16 @@ static const u32 prio_to_weight[40] = {
 u32 sched_nice_to_weight(int nice) {
     if (nice < NICE_MIN) nice = NICE_MIN;
     if (nice > NICE_MAX) nice = NICE_MAX;
-    return prio_to_weight[nice - NICE_MIN]; 
+    return prio_to_weight[nice - NICE_MIN];
+}
+
+/**
+ * @brief (Internal) Advance cfs_min_vruntime monotonically.
+ */
+static void update_min_vruntime(u64 vruntime) {
+    if (vruntime > cfs_min_vruntime) {
+        cfs_min_vruntime = vruntime;
+    }
 }
 
 /**
@@ -59,8 +68,8 @@ static void set_timeslice(task_t *task, u32 total_weight) {
     }
 
     task->sched_slice = slice_ms; // save total slice (ms)
-    task->ticks = slice_ms / jiffy; // convert to clock ticks
-    if (task->ticks == 0) { // at least 1 tick
+    task->ticks = (int)(slice_ms / jiffy); // convert to clock ticks
+    if (task->ticks <= 0) { // at least 1 tick
         task->ticks = 1;
     }
 }
@@ -75,6 +84,14 @@ static void set_timeslice(task_t *task, u32 total_weight) {
  * Normalizes vruntime against cfs_min_vruntime.
  */
 static void __sched_enqueue_rbt(task_t *task) {
+    assert(!get_interrupt_state());
+    assert(task != NULL);
+    assert(task != idle_task);
+    assert(task->magic == XJOS_MAGIC);
+    assert(task->state == TASK_READY);
+    assert(!(task->flags & TASK_ON_RQ));
+    assert(task->weight > 0);
+
     // vruntime check, update to min if smaller
     if (task->vruntime < cfs_min_vruntime) {
         task->vruntime = cfs_min_vruntime;
@@ -88,7 +105,7 @@ static void __sched_enqueue_rbt(task_t *task) {
     while (*link) {
         parent = *link;
         entry = rb_entry(parent, task_t, cfs_node);
-        
+
         if (task->vruntime < entry->vruntime) {
             link = &(*link)->rb_left;
         } else {
@@ -106,21 +123,28 @@ static void __sched_enqueue_rbt(task_t *task) {
 
     // 3. fix rbtree balance
     rb_insert_color(&task->cfs_node, &cfs_ready_root);
-    
-    // 4. update counters
+
+    // 4. update membership flag and counters
+    task->flags |= TASK_ON_RQ;
     cfs_task_count++;
-    cfs_total_weight += task->weight; 
+    cfs_total_weight += task->weight;
 }
 
 /**
  * @brief (Internal) Remove task from CFS ready rbtree
  */
-static task_t* cfs_dequeue(task_t *task) {
-    if (cfs_task_count > 0) {
-        rb_erase(&task->cfs_node, &cfs_ready_root); // remove from tree
-        cfs_task_count--;
-        cfs_total_weight -= task->weight; 
-    }
+static task_t *cfs_dequeue(task_t *task) {
+    assert(!get_interrupt_state());
+    assert(task != NULL);
+    assert(task->flags & TASK_ON_RQ);
+    assert(cfs_task_count > 0);
+    assert(cfs_total_weight >= task->weight);
+
+    rb_erase(&task->cfs_node, &cfs_ready_root); // remove from tree
+    cfs_task_count--;
+    cfs_total_weight -= task->weight;
+    task->flags &= ~TASK_ON_RQ;
+
     // clear node pointers
     task->cfs_node.rb_parent_color = 0;
     task->cfs_node.rb_left = NULL;
@@ -131,17 +155,17 @@ static task_t* cfs_dequeue(task_t *task) {
 /**
  * @brief (Internal) Pick next best task (tree leftmost node)
  */
-static task_t* cfs_pick_next() {
+static task_t *cfs_pick_next(void) {
     struct rb_node *leftmost = rb_first(&cfs_ready_root);
     if (!leftmost) {
         return NULL; // ready queue empty
     }
 
-    task_t* task = rb_entry(leftmost, task_t, cfs_node);
-    
-    // KEY: update global min vruntime
-    cfs_min_vruntime = task->vruntime;
-    
+    task_t *task = rb_entry(leftmost, task_t, cfs_node);
+
+    // Monotonically advance global min vruntime
+    update_min_vruntime(task->vruntime);
+
     return task;
 }
 
@@ -153,17 +177,17 @@ static task_t* cfs_pick_next() {
 /**
  * @brief (Public API) Initializes the scheduler subsystem.
  */
-void _inline sched_init() {
+void sched_init(void) {
     cfs_ready_root = RB_ROOT;
     cfs_task_count = 0;
     cfs_min_vruntime = 0ULL;
-    cfs_total_weight = 0; 
+    cfs_total_weight = 0;
 }
 
 /**
  * @brief (Public API) Enqueues a new/yielded task. (No bonus)
  */
-void _inline sched_enqueue_task(task_t *task) {
+void sched_enqueue_task(task_t *task) {
     __sched_enqueue_rbt(task);
 }
 
@@ -171,11 +195,15 @@ void _inline sched_enqueue_task(task_t *task) {
  * @brief (Public API) Wakes up a task, applies bonus, and enqueues.
  */
 void sched_wakeup_task(task_t *task) {
+    assert(!get_interrupt_state());
+    assert(task != NULL);
+    assert(!(task->flags & TASK_ON_RQ));
+
     // Apply "sleeper fairness" bonus.  This is the only place it is applied:
     // task_unblock() used to apply the same correction a second time.
     u32 gran_ms = SCHED_WAKEUP_GRAN_MS;
     u32 weight = task->weight ? task->weight : 1;
-    u64 bonus = ((u64)gran_ms * NICE_0_WEIGHT) / weight;
+    u64 bonus = ((u64)gran_ms * SCHED_VTIME_SCALE * NICE_0_WEIGHT) / weight;
     if (task->vruntime > bonus) {
         task->vruntime -= bonus;
     } else {
@@ -189,32 +217,44 @@ void sched_wakeup_task(task_t *task) {
 /**
  * @brief (Public API) Gets the current minimum vruntime.
  */
-u64 _inline sched_get_min_vruntime(void) {
+u64 sched_get_min_vruntime(void) {
     return cfs_min_vruntime;
 }
 
 /**
  * @brief (Public API) Gets the current ready task count.
  */
-u32 _inline sched_get_task_count(void) {
+u32 sched_get_task_count(void) {
     return cfs_task_count;
+}
+
+/**
+ * @brief (Public API) Gets the total weight of ready tasks in the tree.
+ */
+u32 sched_get_total_weight(void) {
+    return cfs_total_weight;
 }
 
 /**
  * @brief (Public API) Core Scheduler
  */
-void schedule() {
+void schedule(void) {
     assert(!get_interrupt_state());
 
     task_t *current = running_task();
+    assert(current != NULL);
+    assert(current->magic == XJOS_MAGIC);
+    assert(!(current->flags & TASK_ON_RQ));
     task_t *next = NULL;
 
-    // --- 1. Update current task vruntime (if not idle) ---
-    if (current != idle_task) {
+    // --- 1. Update current task vruntime (skip idle and discarded boot task) ---
+    if (current != idle_task && current->state != TASK_INIT) {
         u32 total_ticks = current->sched_slice / jiffy;
         if (total_ticks == 0) total_ticks = 1;
 
-        u32 ran_ticks = total_ticks - current->ticks;
+        int remaining = current->ticks;
+        assert(remaining >= 0 && remaining <= (int)total_ticks);
+        u32 ran_ticks = total_ticks - (u32)remaining;
         u32 delta_exec_ms = ran_ticks * jiffy;
 
         if (delta_exec_ms > 0) {
@@ -223,8 +263,8 @@ void schedule() {
                 current->weight = NICE_0_WEIGHT;
             }
 
-            // calc vruntime delta
-            u64 vruntime_delta = ((u64)delta_exec_ms * NICE_0_WEIGHT) / current->weight;
+            // calc vruntime delta (ns-scaled to preserve precision for high-weight nice)
+            u64 vruntime_delta = ((u64)delta_exec_ms * SCHED_VTIME_SCALE * NICE_0_WEIGHT) / current->weight;
             current->vruntime += vruntime_delta;
         }
     }
@@ -245,6 +285,11 @@ void schedule() {
         // --- 4. Remove from ready queue ---
         next = cfs_dequeue(candidate);
     } else {
+        // Queue is empty: advance min_vruntime to current's updated vruntime
+        // so blocking/exiting the sole runnable task does not leave min_vruntime stale.
+        if (current != idle_task && current->state != TASK_INIT) {
+            update_min_vruntime(current->vruntime);
+        }
         next = idle_task;
     }
 
@@ -255,9 +300,12 @@ void schedule() {
 
     // --- 6. Switch to next task ---
     assert(next != NULL);
+    assert(next->magic == XJOS_MAGIC);
     next->state = TASK_RUNNING;
 
-    fpu_disable(current); // 当前进程禁用FPU
-    task_activate(next);
-    task_switch(next);
+    if (next != current) {
+        fpu_disable(current); // 当前进程禁用FPU
+        task_activate(next);
+        task_switch(next);
+    }
 }

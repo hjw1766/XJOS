@@ -11,6 +11,9 @@
 #define MIN_TIMESLICE_MS (1 * jiffy) 
 // Wakeup bonus: 2ms (for sleeper fairness)
 #define SCHED_WAKEUP_GRAN_MS (MIN_TIMESLICE_MS / 5)
+// Internal vruntime fixed-point scale: 1 ms = 1,000,000 ns
+// Prevents integer truncation to 0 for negative nice values (nice <= -11).
+#define SCHED_VTIME_SCALE 1000000ULL
 
 // === Public Scheduler API ===
 
@@ -56,6 +59,12 @@ u64 sched_get_min_vruntime(void);
  * @return The number of ready tasks.
  */
 u32 sched_get_task_count(void);
+
+/**
+ * @brief Gets the total weight of tasks currently in the ready queue.
+ * @return The sum of weights of ready tasks.
+ */
+u32 sched_get_total_weight(void);
 
 
 // === Extern Global Variables ===

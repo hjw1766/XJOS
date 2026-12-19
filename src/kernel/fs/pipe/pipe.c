@@ -1,172 +1,209 @@
 #include <fs/fs.h>
-#include <fs/stat.h>
-#include <xjos/task.h>
 #include <xjos/memory.h>
 #include <xjos/arena.h>
 #include <xjos/fifo.h>
+#include <xjos/interrupt.h>
+#include <xjos/wait.h>
 #include <xjos/assert.h>
-#include <xjos/debug.h>
-#include <xjos/errno.h>
 
-#define LOGK(fmt, args...) DEBUGK(fmt, ##args)
+// An anonymous pipe owns one read file and one write file. Their descriptors
+// may be shared; each file holds one inode reference until its last close.
+typedef struct {
+    fifo_t fifo;
+    wait_queue_t readers;
+    wait_queue_t writers;
+    bool read_open;
+    bool write_open;
+} pipe_t;
 
-static inode_t *pipe_open() {
-    inode_t *inode = get_free_inode();
-    // 但是被占用了
-    inode->dev = -FS_TYPE_PIPE;
-    // 申请内存，表示缓冲队列
-    inode->desc = (void *)kmalloc(sizeof(fifo_t));
-    // 管道缓冲区一页内存
-    inode->addr = (void *)alloc_kpage(1);
-    // 两个文件
-    inode->count = 2;
-    // 管道类型
-    inode->type = FS_TYPE_PIPE;
-    inode->rd_end = 1;
-    inode->wr_end = 1;
-    // 管道操作
-    inode->op = fs_get_op(FS_TYPE_PIPE);
-    // 初始化输入输出设备
-    fifo_init((fifo_t *)inode->desc, (char *)inode->buf, PAGE_SIZE);
-    return inode;
+static err_t pipe_open(inode_t **result) {
+    inode_t *inode = try_get_free_inode();
+    if (!inode)
+        return -ENFILE;
+
+    pipe_t *pipe = try_kmalloc(sizeof(*pipe));
+    if (!pipe)
+        return -ENOMEM;
+    char *storage = (char *)try_alloc_kpage(1);
+    if (!storage) {
+        kfree(pipe);
+        return -ENOMEM;
+    }
+
+    fifo_init(&pipe->fifo, storage, PAGE_SIZE);
+    wait_queue_init(&pipe->readers);
+    wait_queue_init(&pipe->writers);
+    pipe->read_open = pipe->write_open = false;
+
+    *inode = (inode_t){
+        .dev = -FS_TYPE_PIPE,
+        .type = FS_TYPE_PIPE,
+        .desc = pipe,
+        .op = fs_get_op(FS_TYPE_PIPE),
+        .count = 1,  // construction reference, transferred to the read file
+    };
+    *result = inode;
+    return EOK;
+}
+
+void pipe_close_end(inode_t *inode, int flags) {
+    pipe_t *pipe = inode->desc;
+    irqsave_t saved = irqsave();
+    if ((flags & O_ACCMODE) == O_WRONLY) {
+        assert(pipe->write_open);
+        pipe->write_open = false;
+        // Readers drain any buffered bytes before observing EOF.
+        wait_queue_wake_all(&pipe->readers, EOK);
+    } else {
+        assert(pipe->read_open);
+        pipe->read_open = false;
+        wait_queue_wake_all(&pipe->writers, -EPIPE);
+    }
+    irqrestore(saved);
 }
 
 static void pipe_close(inode_t *inode) {
-    if (!inode)
-        return;
-    inode->count--;
-    if (inode->count > 0)
+    assert(inode->count);
+    if (--inode->count)
         return;
 
-    // wake whoever is blocked before the fifo and its page disappear
-    if (inode->rxwaiter) {
-        task_unblock(inode->rxwaiter, EOK);
-        inode->rxwaiter = NULL;
-    }
-    if (inode->txwaiter) {
-        task_unblock(inode->txwaiter, EOK);
-        inode->txwaiter = NULL;
-    }
-
-    inode->rd_end = 0;
-    inode->wr_end = 0;
-    inode->type = FS_TYPE_NONE;
-
-    // 释放描述符 fifo
-    kfree(inode->desc);
-    // 释放缓冲区
-    free_kpage((u32)inode->addr, 1);
-    // 释放 inode
+    // A sleeping read/write owns a descriptor. Both queues must already be
+    // empty when the last open file (or a failed constructor) drops the inode.
+    pipe_t *pipe = inode->desc;
+    assert(!pipe->read_open && !pipe->write_open);
+    assert(wait_queue_empty(&pipe->readers));
+    assert(wait_queue_empty(&pipe->writers));
+    free_kpage((u32)pipe->fifo.buf, 1);
+    kfree(pipe);
+    inode->desc = NULL;
     put_free_inode(inode);
 }
 
 static int pipe_read(inode_t *inode, char *data, int count, off_t offset) {
-    fifo_t *fifo = (fifo_t *)inode->desc;
-    int nr = 0;
-    while (nr < count) {
-        if (fifo_empty(fifo)) {
-            // no writer left: end of file
-            if (!inode->wr_end)
-                break;
-            inode->rxwaiter = running_task();
-            int ret = task_block(inode->rxwaiter, NULL, TASK_BLOCKED, TIMELESS);
-            inode->rxwaiter = NULL;
-            if (ret < EOK)
-                break;
-            continue;
+    (void)offset;
+    if (!count)
+        return 0;
+
+    pipe_t *pipe = inode->desc;
+    fifo_t *fifo = &pipe->fifo;
+    irqsave_t saved = irqsave();
+    while (fifo_empty(fifo)) {
+        if (!pipe->write_open) {
+            irqrestore(saved);
+            return 0;
         }
-        data[nr++] = fifo_get(fifo);
-        if (inode->txwaiter) {
-            task_unblock(inode->txwaiter, EOK);
-            inode->txwaiter = NULL;
+        err_t err = wait_queue_sleep_locked(&pipe->readers, WAIT_INTERRUPTIBLE, TIMELESS);
+        if (err < EOK) {
+            irqrestore(saved);
+            return err;
         }
     }
+
+    // A short read returns immediately, even when the writer stays open.
+    int nr = 0;
+    while (nr < count && !fifo_empty(fifo))
+        data[nr++] = fifo_get(fifo);
+
+    wait_queue_wake_one(&pipe->writers, EOK);
+    if (!fifo_empty(fifo))
+        wait_queue_wake_one(&pipe->readers, EOK);
+    irqrestore(saved);
     return nr;
 }
 
 static int pipe_write(inode_t *inode, char *data, int count, off_t offset) {
-    fifo_t *fifo = (fifo_t *)inode->desc;
-    int nr = 0;
-    while (nr < count) {
-        // no reader left
-        if (!inode->rd_end)
-            return nr ? nr : -EPIPE;
+    (void)offset;
+    if (!count)
+        return 0;
 
+    pipe_t *pipe = inode->desc;
+    fifo_t *fifo = &pipe->fifo;
+    int nr = 0;
+    irqsave_t saved = irqsave();
+    while (nr < count) {
+        if (!pipe->read_open) {
+            irqrestore(saved);
+            return nr ? nr : -EPIPE;
+        }
         if (fifo_full(fifo)) {
-            inode->txwaiter = running_task();
-            int ret = task_block(inode->txwaiter, NULL, TASK_BLOCKED, TIMELESS);
-            inode->txwaiter = NULL;
-            if (ret < EOK)
-                break;
+            err_t err = wait_queue_sleep_locked(&pipe->writers, WAIT_INTERRUPTIBLE, TIMELESS);
+            if (err < EOK) {
+                irqrestore(saved);
+                return nr ? nr : err;
+            }
             continue;
         }
-        fifo_put(fifo, data[nr++]);
-        if (inode->rxwaiter) {
-            task_unblock(inode->rxwaiter, EOK);
-            inode->rxwaiter = NULL;
-        }
+
+        // fifo_put discards the oldest byte on overflow. Never call it full.
+        while (nr < count && !fifo_full(fifo))
+            fifo_put(fifo, data[nr++]);
+
+        wait_queue_wake_one(&pipe->readers, EOK);
     }
+    // Hand off unused room to another waiting writer.
+    if (!fifo_full(fifo))
+        wait_queue_wake_one(&pipe->writers, EOK);
+    irqrestore(saved);
     return nr;
 }
 
 int sys_pipe(fd_t pipefd[2]) {
-    // LOGK("pipe system call!!!!!!! %d\n", sizeof(fifo_t));
+    if (!memory_access(pipefd, 2 * sizeof(fd_t), true, true))
+        return -EFAULT;
 
-    inode_t *inode = pipe_open();
+    inode_t *inode;
+    err_t err = pipe_open(&inode);
+    if (err < EOK)
+        return err;
 
-    task_t *task = running_task();
-    file_t *files[2];
-    int ret = -EMFILE;
-
-    pipefd[0] = fd_get(&files[0]);
-    if (pipefd[0] < EOK) {
-        ret = pipefd[0];
-        goto rollback;
+    pipe_t *pipe = inode->desc;
+    file_t *file;
+    fd_t rd = fd_get(&file);
+    if (rd < 0) {
+        iput(inode);
+        return rd;
     }
+    file->inode = inode;
+    file->flags = O_RDONLY;
+    file->offset = 0;
+    pipe->read_open = true;
 
-    pipefd[1] = fd_get(&files[1]);
-    if (pipefd[1] < EOK) {
-        ret = pipefd[1];
-        fd_put(pipefd[0]);
-        goto rollback;
+    fd_t wr = fd_get(&file);
+    if (wr < 0) {
+        fd_put(rd);
+        return wr;
     }
+    inode->count++;
+    file->inode = inode;
+    file->flags = O_WRONLY;
+    file->offset = 0;
+    pipe->write_open = true;
 
-    files[0]->inode = inode;
-    files[0]->flags = O_RDONLY;
-
-    files[1]->inode = inode;
-    files[1]->flags = O_WRONLY;
-
+    // Publish both descriptors only once all allocations have succeeded.
+    pipefd[0] = rd;
+    pipefd[1] = wr;
     return EOK;
-
-rollback:
-    iput(inode);
-    return ret;
 }
 
 static fs_op_t pipe_op = {
-    fs_default_nosys,
-    fs_default_nosys,
-
-    fs_default_nosys,
-    pipe_close,
-
-    pipe_read,
-    pipe_write,
-    fs_default_nosys,
-
-    fs_default_nosys,
-    fs_default_nosys,
-
-    fs_default_nosys,
-    fs_default_nosys,
-    fs_default_nosys,
-    fs_default_nosys,
-    fs_default_nosys,
-    fs_default_nosys,
-    fs_default_nosys,
+    .mkfs = fs_default_nosys,
+    .super = fs_default_nosys,
+    .open = fs_default_nosys,
+    .close = pipe_close,
+    .read = pipe_read,
+    .write = pipe_write,
+    .truncate = fs_default_nosys,
+    .stat = fs_default_nosys,
+    .permission = fs_default_nosys,
+    .namei = fs_default_nosys,
+    .mkdir = fs_default_nosys,
+    .rmdir = fs_default_nosys,
+    .link = fs_default_nosys,
+    .unlink = fs_default_nosys,
+    .mknod = fs_default_nosys,
+    .readdir = fs_default_nosys,
 };
 
-void pipe_init() {
+void pipe_init(void) {
     fs_register_op(FS_TYPE_PIPE, &pipe_op);
 }

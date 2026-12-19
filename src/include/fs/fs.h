@@ -44,10 +44,7 @@ typedef struct inode_t {
 
     void *desc;
 
-    union {
-        struct buffer_t *buf;   // inode 描述符对应buf
-        void *addr;             // pipe 缓冲地址
-    };
+    struct buffer_t *buf;   // inode 描述符对应buf
 
     dev_t dev;  // 设备号
     dev_t rdev; // 虚拟设备号
@@ -70,12 +67,6 @@ typedef struct inode_t {
 
     struct super_t *super;   // 超级块
     struct fs_op_t *op;      // 文件系统操作
-
-    struct task_t *rxwaiter;    // read wait process
-    struct task_t *txwaiter;    // write wait process
-
-    int rd_end;     // open read ends (pipe only)
-    int wr_end;     // open write ends (pipe only)
 } inode_t;
 
 typedef struct super_t {
@@ -168,6 +159,7 @@ void put_free_inode(inode_t *inode);
 
 file_t *get_file();
 void put_file(file_t *file);
+void pipe_close_end(inode_t *inode, int flags);
 
 #define P_EXEC IXOTH
 #define P_READ IROTH

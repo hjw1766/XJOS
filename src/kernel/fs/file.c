@@ -40,34 +40,18 @@ file_t *get_file() {
 }
 
 
-void put_file(file_t *file) {  
+void put_file(file_t *file) {
     assert(file->count > 0);
-    file->count--;
-    if (!file->count) {  
-        inode_t *inode = file->inode;
+    if (--file->count)
+        return;
 
-        // pipe ends are counted separately from inode references, because
-        // dup2 shares one file_t between descriptors
-        if (inode && inode->type == FS_TYPE_PIPE) {
-            if (file->flags & O_WRONLY) {
-                if (inode->wr_end > 0)
-                    inode->wr_end--;
-                if (!inode->wr_end && inode->rxwaiter) {
-                    task_unblock(inode->rxwaiter, EOK);
-                    inode->rxwaiter = NULL;
-                }
-            } else {
-                if (inode->rd_end > 0)
-                    inode->rd_end--;
-                if (!inode->rd_end && inode->txwaiter) {
-                    task_unblock(inode->txwaiter, EOK);
-                    inode->txwaiter = NULL;
-                }
-            }
-        }
-
-        iput(file->inode);
-    }
+    // dup/dup2 and fork share this open file. Only its last reference
+    // closes a pipe direction, even when descriptors live in other tasks.
+    inode_t *inode = file->inode;
+    file->inode = NULL;
+    if (inode && inode->type == FS_TYPE_PIPE)
+        pipe_close_end(inode, file->flags);
+    iput(inode);
 }
 
 

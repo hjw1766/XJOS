@@ -401,7 +401,7 @@ static void task_kill_session(task_t *task) {
 
     for (size_t i = 0; i < TASK_NR; i++) {
         task_t *child = tasks_table[i];
-        if (!child) continue;
+        if (!child || child->state == TASK_DIED) continue;
 
         if (task == child || task->sid != child->sid) continue;
 
@@ -412,8 +412,10 @@ static void task_kill_session(task_t *task) {
 static void task_free_tty(task_t *task) {
     if (task_leader(task) && task->tty > 0) {
         device_t *device = device_get(task->tty);
-        tty_t *tty = (tty_t *)device->ptr;
-        tty->pgid = 0; // 解除终端关联
+        if (device && device->ptr) {
+            tty_t *tty = (tty_t *)device->ptr;
+            tty->pgid = 0; // 解除终端关联
+        }
     }
 }
 
@@ -582,7 +584,8 @@ void task_exit(int status) {
 
     // 3. Destroy user address space and switch CR3 & task->pde to KERNEL_PAGE_DIR
     //    atomically before releasing the old page directory frame.
-    free_pde();
+    if (task->pde != KERNEL_PAGE_DIR)
+        free_pde();
 
 #ifdef XJOS_KERNEL_SELFTEST
     task_exit_selftest_post_pde(task, selftest_old_pde);
@@ -590,87 +593,123 @@ void task_exit(int status) {
 
     LOGK("task %s 0x%p exit...\n", task->name, task);
 
-    // 4. Atomic zombie transition (no further blocking): reparent children,
-    //    publish final exit_status, enter TASK_DIED, notify parent (SIGCHLD
-    //    and waitpid wakeup), then schedule away permanently.
+    // 4. Atomic zombie transition (no further blocking): reparent orphaned
+    //    children to init (PID 1), publish final exit_status, enter TASK_DIED,
+    //    notify reaper/parent (SIGCHLD and waitpid wakeup), then schedule away.
     (void)irqsave();
 
-    task_t *parent = tasks_table[task->ppid];
-    if (!parent) parent = tasks_table[1]; // Fallback to Init
-    task->ppid = parent->pid;
+    task_t *reaper = tasks_table[1];
+    task_t *parent = (task->ppid > 0 && task->ppid < TASK_NR) ? tasks_table[task->ppid] : NULL;
+    if (!parent || parent->state == TASK_DIED) {
+        parent = reaper;
+        if (parent && parent != task) {
+            task->ppid = parent->pid;
+            if (!task->sibling.next)
+                list_pushback(&parent->children, &task->sibling);
+        }
+    }
 
     bool adopted_zombie = false;
-    while (!list_empty(&task->children)) {
-        list_node_t *node = list_pop(&task->children);
-        task_t *child = list_entry(node, task_t, sibling);
-        child->ppid = parent->pid;
-        list_pushback(&parent->children, &child->sibling);
-        if (child->state == TASK_DIED)
-            adopted_zombie = true;
+    if (reaper && task != reaper) {
+        while (!list_empty(&task->children)) {
+            list_node_t *node = list_pop(&task->children);
+            task_t *child = list_entry(node, task_t, sibling);
+            child->ppid = reaper->pid;
+            list_pushback(&reaper->children, &child->sibling);
+            if (child->state == TASK_DIED)
+                adopted_zombie = true;
+        }
     }
 
     task->exit_status = status;
     task->state = TASK_DIED;
 
-    task_notify_parent(task);
+    if (adopted_zombie && reaper && reaper != parent) {
+        task_post_signal(reaper, SIGCHLD);
+        if (reaper->state == TASK_WAITING && reaper->waitpid == -1) {
+            task_unblock(reaper, EOK);
+        }
+    }
 
-    if (parent->state == TASK_WAITING &&
-       (parent->waitpid == -1 || parent->waitpid == task->pid ||
-        (adopted_zombie && parent->waitpid == -1))) {
-        task_unblock(parent, EOK);
+    if (parent && parent != task) {
+        task_notify_parent(task);
+        if (parent->state == TASK_WAITING &&
+           (parent->waitpid == -1 || parent->waitpid == task->pid)) {
+            task_unblock(parent, EOK);
+        }
     }
 
     schedule();
     panic("task_exit: schedule returned to dead task %s\n", task->name);
 }
 
+static void task_reap_child(task_t *child) {
+    assert(!get_interrupt_state());
+    assert(child->state == TASK_DIED);
+    assert(!(child->flags & TASK_ON_RQ));
+    assert(!child->node.next && !child->node.prev);
+    assert(!child->block_timer && !child->timer && !child->alarm);
+
+    tasks_table[child->pid] = NULL;
+    if (child->sibling.next)
+        list_remove(&child->sibling);
+    free_kpage((u32)child, 1);
+}
+
 pid_t task_waitpid(pid_t pid, int32 *status) {
-    irqsave_t intr = irqsave();
     task_t *task = running_task();
+    if (status && task->uid != KERNEL_USER &&
+        !memory_access(status, sizeof(int32), true, true)) {
+        return -EFAULT;
+    }
+    if (pid != -1 && pid <= 0) {
+        return -ECHILD;
+    }
+
+    irqsave_t intr = irqsave();
     task_t *child = NULL;
 
     while (true) {
         bool has_child = false;
 
         list_node_t *node;
-        // 遍历所有子进程
         list_for_each(node, &task->children) {
             task_t *ptr = list_entry(node, task_t, sibling);
 
-            // 如果指定了 PID 且不匹配，跳过
             if (pid != -1 && ptr->pid != pid) continue;
 
             has_child = true;
 
-            // 发现僵尸进程 (ZOMBIE/DIED)
             if (ptr->state == TASK_DIED) {
                 child = ptr;
                 goto found;
             }
         }
 
-        // 如果有子进程但都在运行，则阻塞当前进程等待
         if (has_child) {
+            if (task_signal_pending(task)) {
+                irqrestore(intr);
+                return -EINTR;
+            }
             task->waitpid = pid;
-            task_block(task, NULL, TASK_WAITING, TIMELESS);
-            continue; // 被唤醒后重新扫描
+            err_t wret = task_block(task, NULL, TASK_WAITING, TIMELESS);
+            task->waitpid = 0;
+            if (wret == -EINTR) {
+                irqrestore(intr);
+                return -EINTR;
+            }
+            continue;
         }
 
-        // 没有符合条件的子进程 (ECHILD)
         break;
     }
     irqrestore(intr);
-    return -1;
+    return -ECHILD;
 
 found:
     if (status) *status = child->exit_status;
     pid_t ret = child->pid;
-
-    // 彻底销毁子进程 PCB 与内核栈
-    assert(!(child->flags & TASK_ON_RQ));
-    tasks_table[child->pid] = NULL;
-    list_remove(&child->sibling);
-    free_kpage((u32)child, 1);
+    task_reap_child(child);
 
     irqrestore(intr);
     return ret;

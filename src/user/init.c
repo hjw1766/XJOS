@@ -1,6 +1,7 @@
 #include <xjos/types.h>
 #include <xjos/stdio.h>
 #include <xjos/syscall.h>
+#include <xjos/errno.h>
 
 static char *default_envp[] = {
     "HOME=/",
@@ -37,7 +38,12 @@ int main(int argc, char **argv, char **envp) {
             continue;
         }
 
-        (void)waitpid(pid, &status);
+        // Reap any adopted orphan zombies while supervising /bin/sh.
+        while (true) {
+            pid_t reaped = waitpid(-1, &status);
+            if (reaped == pid || reaped == -ECHILD)
+                break;
+        }
 
         // Avoid tight respawn loops if sh exits immediately.
         sleep(200);

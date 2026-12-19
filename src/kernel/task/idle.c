@@ -6,13 +6,18 @@
 
 
 void idle_thread() {
-    irqrestore(true); // ensure idle thread interrupt enabled
+    // Kernel thread entry: explicitly enable IRQs (not restoring a saved token).
+    set_interrupt_state(true);
     while (true) {
-        // hlt: stop CPU until next interrupt (like clock)
-        // so idle loop not 100% CPU
+        // Keep low-level sti+hlt together: x86 guarantees an interrupt shadow
+        // across the instruction following sti so a wakeup cannot be lost
+        // before entering hlt.
         asm volatile(
-            "sti\n" // (Original)
-            "hlt\n"
+            "sti\n\t"
+            "hlt"
+            :
+            :
+            : "memory"
         );
     }
 }

@@ -3,16 +3,17 @@
 
 
 #include <xjos/types.h>
+#include <xjos/interrupt.h>
 
 
 typedef struct {
     volatile u8 locked;   // 0=unlocked, 1=locked
-    
-    // debugging
+
+    // debugging & saved interrupt state for the current holder
     const char *name;
     int holder_cpu;
-    bool intr_state;
-}spinlock_t;
+    irqsave_t intr_state;
+} spinlock_t;
 
 
 void spin_init(spinlock_t *lock, const char *name);

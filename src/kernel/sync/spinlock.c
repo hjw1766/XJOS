@@ -7,43 +7,43 @@ void spin_init(spinlock_t *lock, const char *name) {
     lock->locked = 0;
     lock->name = name;
     lock->holder_cpu = -1;
-    lock->intr_state = true;
+    lock->intr_state = false;
 }
 
 
 /*
- * @brief get spinlock
- * 1. turn off interrupt
- * 2. atomic operation get lock
- * 3. wait until lock get success
-*/
+ * Acquire a single-core spinlock while saving and disabling interrupts.
+ *
+ * The prior IF state is kept in a local variable until lock ownership is
+ * established so a contended path never overwrites the current holder's state.
+ * Nested distinct spinlocks must be released in reverse (LIFO) order, and
+ * callers must not sleep or call schedule() while holding a spinlock.
+ */
 void spin_lock(spinlock_t *lock) {
-    lock->intr_state = interrupt_disable();
+    irqsave_t state = irqsave();
 
     assert(lock->holder_cpu != 0);
 
-    // spin
     while (__sync_lock_test_and_set(&lock->locked, 1) != 0) {
         asm volatile("pause");
     }
 
     lock->holder_cpu = 0;
+    lock->intr_state = state;
 }
 
 
 /*
- * @brief release spinlock
- * 1. safe check lock holder
- * 2. atomic operation release lock
- * 3. turn on interrupt
-*/
+ * Release a spinlock and restore the interrupt state saved on acquisition.
+ */
 void spin_unlock(spinlock_t *lock) {
     assert(lock->locked == 1);
     assert(lock->holder_cpu == 0);
 
+    irqsave_t state = lock->intr_state;
     lock->holder_cpu = -1;
 
     __sync_lock_release(&lock->locked);
 
-    set_interrupt_state(lock->intr_state);
+    irqrestore(state);
 }

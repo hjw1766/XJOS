@@ -74,7 +74,8 @@ void init_thread() {
 
 
 void sync_thread() {
-    irqrestore(true);
+    // Kernel thread entry: explicitly enable IRQs (not restoring a saved token).
+    set_interrupt_state(true);
     while (true) {
         irqsave_t intr = irqsave();
         if (task_sync_done)

@@ -96,6 +96,7 @@ void clear_user_space(void);
 // get vaddr's paddr
 u32 get_paddr(u32 vaddr);
 
+int copy_on_write(u32 vaddr);
 bool memory_access(void *vaddr, size_t size, bool write, bool user);
 u8 memory_page_refcount(u32 paddr);
 u32 memory_free_pages(void);

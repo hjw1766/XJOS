@@ -10,6 +10,7 @@ import os
 import secrets
 import sys
 import time
+import re
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qemu_harness import (  # noqa: E402
@@ -128,6 +129,20 @@ def run_fscheck(build_dir, timeout, diag_root, verbose):
                 assert_contains("applet_ls_present", ls_out, "t_empty.txt")
                 assert_contains("applet_ls_present", ls_out, "t_err.txt")
                 mark("applets_touch_wc_head_cat_ls")
+
+                ps = sess.run_command_capture("ps", "task_snapshot")
+                if not re.search(r"(?m)^\s*\d+\s+\d+\s+-?\d+\s+running\s+/bin/ps\s*$", ps):
+                    raise AssertionMismatchError("ps missing current task: %r" % ps)
+                assert_contains("ps", ps, "/bin/sh")
+                assert_contains("ps", ps, "idle")
+                stats = sess.run_command_capture("kstat", "kernel_snapshot")
+                match = re.search(r"ticks=(\d+) tick_ms=(\d+) free_pages=(\d+) tasks=(\d+) ready=(\d+) ready_weight=(\d+)", stats)
+                if not match:
+                    raise AssertionMismatchError("unexpected kstat format: %r" % stats)
+                ticks, tick_ms, free, count, ready, weight = map(int, match.groups())
+                if not (ticks and tick_ms and free and 0 <= ready < count and bool(ready) == bool(weight)):
+                    raise AssertionMismatchError("inconsistent kstat: %r" % stats)
+                mark("ps_and_kstat", stats.strip())
 
                 # 4. File deletion (rm)
                 sess.run_command_done("rm /mnt/t_rw.txt", "fs_rm_rw")

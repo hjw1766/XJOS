@@ -4,6 +4,7 @@
 #include <xjos/errno.h>
 #include <xjos/syscall_nr.h>
 #include <xjos/task.h>
+#include <xjos/kstat.h>
 #include <fs/buffer.h>
 
 
@@ -114,6 +115,7 @@ void syscall_init() {
         syscall_table[i] = sys_default;
     }
 
+    syscall_table[SYS_NR_KSTAT] = sys_kstat;
     syscall_table[SYS_NR_TEST] = sys_test;
     syscall_table[SYS_NR_EXIT] = task_exit;
     syscall_table[SYS_NR_SLEEP] = task_sleep;

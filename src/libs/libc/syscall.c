@@ -1,4 +1,5 @@
 #include <xjos/syscall.h>
+#include <xjos/kstat.h>
 #include <xjos/signal.h>
 
 
@@ -113,6 +114,10 @@ pid_t waitpid(pid_t pid, int32 *status) {
     return _syscall2(SYS_NR_WAITPID, pid, (u32)status);
 }
 
+
+int kstat(kstat_t *out) {
+    return _syscall2(SYS_NR_KSTAT, (u32)out, sizeof(*out));
+}
 
 pid_t getpid() {
     return _syscall0(SYS_NR_GETPID);

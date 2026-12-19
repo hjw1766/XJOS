@@ -47,24 +47,75 @@ task_t *running_task() {
     return (task_t *)(esp & 0xfffff000);
 }
 
-// 寻找空闲任务槽
-static task_t *get_free_task() {
+#ifdef XJOS_KERNEL_SELFTEST
+static int fork_fail_step = 0;
+
+void task_fork_set_fail_step(int step) {
+    fork_fail_step = step;
+}
+
+static bool fork_inject_fail(int step) {
+    if (fork_fail_step == step) {
+        fork_fail_step = 0;
+        return true;
+    }
+    return false;
+}
+#endif
+
+// 公共资源清理辅助：释放 FPU 状态与用户虚拟位图
+void task_release_fpu(task_t *task) {
+    if (task->fpu) {
+        fpu_disable(task);
+        kfree(task->fpu);
+        task->fpu = NULL;
+    }
+    task->flags &= ~(TASK_FPU_USED | TASK_FPU_ENABLED);
+}
+
+void task_release_vmap(task_t *task) {
+    if (task->vmap && task->vmap != &kernel_map) {
+        if (task->vmap->bits) {
+            free_kpage((u32)task->vmap->bits, 1);
+            task->vmap->bits = NULL;
+        }
+        kfree(task->vmap);
+        task->vmap = &kernel_map;
+    }
+}
+
+// 可失败分配空闲任务槽与 PCB 页（不提前发布到 tasks_table，由调用方在初始化完成后发布）
+static task_t *try_alloc_task_slot(pid_t *pid_out, err_t *err_out) {
     for (int i = 0; i < TASK_NR; i++) {
         if (tasks_table[i] == NULL) {
-            // 分配 1 页 (4KB) 用于 PCB + 内核栈
-            u32 page = alloc_kpage(1);
-            if (page == 0) panic("OOM: task creation");
-            
+            u32 page = try_alloc_kpage(1);
+            if (page == 0) {
+                if (err_out) *err_out = -ENOMEM;
+                return NULL;
+            }
             task_t *task = (task_t *)page;
             memset(task, 0, PAGE_SIZE);
-            
             task->pid = i;
-            tasks_table[i] = task;
+            if (pid_out) *pid_out = i;
+            if (err_out) *err_out = EOK;
             return task;
         }
     }
-    panic("No free task slot");
+    if (err_out) *err_out = -EAGAIN;
     return NULL;
+}
+
+// 内核启动期创建系统线程用（不可恢复失败时 panic）
+static task_t *get_free_task() {
+    pid_t pid = 0;
+    err_t err = EOK;
+    task_t *task = try_alloc_task_slot(&pid, &err);
+    if (!task) {
+        if (err == -ENOMEM) panic("OOM: task creation");
+        panic("No free task slot");
+    }
+    tasks_table[pid] = task;
+    return task;
 }
 
 // pid -> task
@@ -189,123 +240,159 @@ void task_activate(task_t *task) {
 pid_t task_fork() {
     assert(!get_interrupt_state());
     task_t *parent = running_task();
-    task_t *child = get_free_task();
-    pid_t pid = child->pid;
+    if (parent->uid == KERNEL_USER)
+        return -EPERM;
 
-    // 1. 复制 PCB (包含内核栈数据)
-    // 此时 child->stack 指向的是 parent 的旧地址，是错误的，下面会修正
-    memcpy(child, parent, PAGE_SIZE); 
+    pid_t pid = 0;
+    err_t err = EOK;
+#ifdef XJOS_KERNEL_SELFTEST
+    if (fork_inject_fail(1))
+        return -EAGAIN;
+#endif
+    task_t *child = try_alloc_task_slot(&pid, &err);
+    if (!child)
+        return err;
 
-    // -----------------------------------------------------------------------
-    // [重构内核栈]
-    // 目标：让子进程被调度时，跳过 task_fork 的函数体，直接从中断出口(interrupt_exit)返回
-    // -----------------------------------------------------------------------
-    
-    // A. 定位父进程栈底的 intr_frame (保存了用户态上下文)
+    // 1. 复制父进程 PCB（不提前发布至 tasks_table，也不提前递增共享引用计数）
+    memcpy(child, parent, sizeof(task_t));
+
+    // 重构子进程内核栈：切入后直接跳转至 interrupt_exit 返回用户态 (eax = 0)
     intr_frame_t *parent_iframe = (intr_frame_t *)((u32)parent + PAGE_SIZE - sizeof(intr_frame_t));
     intr_frame_t *child_iframe  = (intr_frame_t *)((u32)child + PAGE_SIZE - sizeof(intr_frame_t));
-    
-    // B. 复制用户态现场
-    // 这一步确保子进程回到用户态时，EIP/ESP/寄存器都和父进程一模一样
     *child_iframe = *parent_iframe;
-    
-    // C. [核心差异] 子进程返回值为 0
     child_iframe->eax = 0;
 
-    // D. 构造用于 switch_to 切换的 task_frame
-    // 我们把它放在 intr_frame 的下面
     task_frame_t *child_task_frame = (task_frame_t *)((u32)child_iframe - sizeof(task_frame_t));
-    
-    // E. 初始化 task_frame
     memset(child_task_frame, 0, sizeof(task_frame_t));
-    
-    // F. 设置调度返回地址
-    // 当 schedule() 选中子进程并执行 ret 时，CPU 将跳转到 interrupt_exit
-    child_task_frame->eip = interrupt_exit; 
-    
-    // 调试魔数
-    child_task_frame->ebp = 0x44444444; 
+    child_task_frame->eip = interrupt_exit;
+    child_task_frame->ebp = 0x44444444;
     child_task_frame->ebx = 0x55555555;
-
-    // G. 修正子进程的栈指针 (ESP)
-    // 此时 child->stack 指向我们刚刚伪造好的 task_frame
     child->stack = (u32 *)child_task_frame;
 
-    // -----------------------------------------------------------------------
-
-    // 2. 修正 PCB 属性
+    // 2. 修正独立属性（待回滚指针先置安全值）
     child->pid = pid;
     child->ppid = parent->pid;
-    child->state = TASK_READY;
+    child->state = TASK_INIT;
     child->exit_status = 0;
     child->wait_result = EOK;
-    child->flags &= ~(TASK_EXITING | TASK_ON_RQ);
+    child->waitpid = 0;
+    child->signal = 0; // POSIX: 未决信号不跨 fork 继承
+    child->flags &= ~(TASK_EXITING | TASK_ON_RQ | TASK_FPU_ENABLED);
     child->block_timer = NULL;
     child->timer = NULL;
     child->alarm = NULL;
+    child->pwd = NULL;
+    child->vmap = &kernel_map;
+    child->fpu = NULL;
+    child->pde = KERNEL_PAGE_DIR;
     child->magic = XJOS_MAGIC;
-
-    // add, fix ref count
-    for (int i = 0; i < TASK_FILE_NR; i++) {
-        file_t *file = child->files[i];
-        if (file) {
-            file->count++;  // 增加引用计数
-        }
-    }
-
-    // dir ref count
-    if (child->ipwd) child->ipwd->count++;
-    if (child->iroot) child->iroot->count++;
-    if (child->iexec) child->iexec->count++;
-
-    // 深拷贝 pwd
-    child->pwd = kmalloc(MAX_PATH_LEN);
-    strcpy(child->pwd, parent->pwd);
-
-
-    // 3. 调度初始化
-    child->vruntime = sched_get_min_vruntime();
-    child->sched_slice = 0;
-    child->ticks = 0;
 
     list_init(&child->children);
     list_node_init(&child->sibling);
     list_node_init(&child->node);
-
-    // 红黑树内部在插入前会初始化节点，这里清零以防万一
     memset(&child->cfs_node, 0, sizeof(child->cfs_node));
 
-    // 4. 内存空间深拷贝
-    // 必须为子进程分配独立的 vmap 结构，但初始内容继承自父进程
-    child->vmap = kmalloc(sizeof(bitmap_t));
+    // 3. 依次分配所有可失败资源；任何一步失败均完整回滚，不污染父进程或引用计数
+    char *pwd = NULL;
+    bitmap_t *vmap = NULL;
+    void *vmap_bits = NULL;
+    fpu_t *fpu = NULL;
+    page_entry_t *new_pde = NULL;
+
+#ifdef XJOS_KERNEL_SELFTEST
+    if (fork_inject_fail(2))
+        goto rollback;
+#endif
+    pwd = (char *)try_kmalloc(MAX_PATH_LEN);
+    if (!pwd)
+        goto rollback;
+    strcpy(pwd, parent->pwd ? parent->pwd : "/");
+    child->pwd = pwd;
+
+#ifdef XJOS_KERNEL_SELFTEST
+    if (fork_inject_fail(3))
+        goto rollback;
+#endif
+    vmap = (bitmap_t *)try_kmalloc(sizeof(bitmap_t));
+    if (!vmap)
+        goto rollback;
+    memset(vmap, 0, sizeof(bitmap_t));
     if (parent->vmap) {
-        memcpy(child->vmap, parent->vmap, sizeof(bitmap_t));
-        // 关键：必须深拷贝位图缓冲区，否则父子进程会争抢同一个物理页分配状态
+        memcpy(vmap, parent->vmap, sizeof(bitmap_t));
+        vmap->bits = NULL;
         if (parent->vmap->bits) {
-            void *buf = (void *)alloc_kpage(1);
-            memcpy(buf, parent->vmap->bits, PAGE_SIZE);
-            child->vmap->bits = buf;
+#ifdef XJOS_KERNEL_SELFTEST
+            if (fork_inject_fail(4)) {
+                kfree(vmap);
+                goto rollback;
+            }
+#endif
+            vmap_bits = (void *)try_alloc_kpage(1);
+            if (!vmap_bits) {
+                kfree(vmap);
+                goto rollback;
+            }
+            memcpy(vmap_bits, parent->vmap->bits, PAGE_SIZE);
+            vmap->bits = vmap_bits;
         }
     }
+    child->vmap = vmap;
 
-    // FPU 状态拷贝 (如果父进程使用了 FPU)
-    if(parent->fpu) {
-        child->fpu = kmalloc(sizeof(fpu_t));
-        memcpy(child->fpu, parent->fpu, sizeof(fpu_t));
+    if (parent->fpu) {
+#ifdef XJOS_KERNEL_SELFTEST
+        if (fork_inject_fail(5))
+            goto rollback;
+#endif
+        fpu = (fpu_t *)try_kmalloc(sizeof(fpu_t));
+        if (!fpu)
+            goto rollback;
+        memcpy(fpu, parent->fpu, sizeof(fpu_t));
+        child->fpu = fpu;
     }
- 
-    // 拷贝页目录 (COW 或 深拷贝由内存管理模块决定)
-    child->pde = (u32)copy_pde();
 
-    // 5. 加入就绪队列
+#ifdef XJOS_KERNEL_SELFTEST
+    if (fork_inject_fail(6))
+        goto rollback;
+#endif
+    new_pde = copy_pde();
+    if (!new_pde)
+        goto rollback;
+    child->pde = (u32)new_pde;
+
+    // 4. 提交点：此后不再有可失败操作，递增共享引用计数并发布任务
+    for (int i = 0; i < TASK_FILE_NR; i++) {
+        file_t *file = child->files[i];
+        if (file) {
+            file->count++;
+        }
+    }
+    if (child->ipwd) child->ipwd->count++;
+    if (child->iroot) child->iroot->count++;
+    if (child->iexec) child->iexec->count++;
+
+    child->vruntime = sched_get_min_vruntime();
+    child->sched_slice = 0;
+    child->ticks = 0;
+    child->state = TASK_READY;
+
+    tasks_table[pid] = child;
     list_pushback(&parent->children, &child->sibling);
 #ifdef XJOS_KERNEL_SELFTEST
     sched_stats_on_create(child);
 #endif
     sched_enqueue_task(child);
 
-    // 父进程返回子进程 PID
-    return child->pid; 
+    return child->pid;
+
+rollback:
+    task_release_fpu(child);
+    task_release_vmap(child);
+    if (child->pwd) {
+        kfree(child->pwd);
+        child->pwd = NULL;
+    }
+    free_kpage((u32)child, 1);
+    return -ENOMEM;
 }
 
 // 如果是会话领导者，杀死整个会话
@@ -484,19 +571,8 @@ void task_exit(int status) {
         task->pwd = NULL;
     }
 
-    if (task->fpu) {
-        kfree(task->fpu);
-        task->fpu = NULL;
-        task->flags &= ~(TASK_FPU_USED | TASK_FPU_ENABLED);
-    }
-
-    if (task->vmap && task->vmap != &kernel_map) {
-        if (task->vmap->bits) {
-            free_kpage((u32)task->vmap->bits, 1);
-        }
-        kfree(task->vmap);
-        task->vmap = &kernel_map;
-    }
+    task_release_fpu(task);
+    task_release_vmap(task);
 
 #ifdef XJOS_KERNEL_SELFTEST
     extern u32 task_exit_selftest_pre_pde(task_t *task);
@@ -617,7 +693,9 @@ void task_prepare_user_mode() {
         bitmap_init(task->vmap, buf, USER_MMAP_SIZE / PAGE_SIZE / 8, USER_MMAP_ADDR / PAGE_SIZE);
 
         // 复制页表并切换
-        task->pde = (u32)copy_pde();
+        page_entry_t *new_pde = copy_pde();
+        if (!new_pde) panic("OOM: init pde");
+        task->pde = (u32)new_pde;
     }
 
     set_cr3(task->pde);

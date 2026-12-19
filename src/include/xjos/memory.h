@@ -91,6 +91,7 @@ err_t map_area(u32 paddr, u32 size);
 page_entry_t *copy_pde();
 
 void free_pde();
+void clear_user_space(void);
 
 // get vaddr's paddr
 u32 get_paddr(u32 vaddr);

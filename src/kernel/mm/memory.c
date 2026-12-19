@@ -616,25 +616,8 @@ u32 memory_free_pages(void) {
     return free_pages;
 }
 
-void free_pde() {
-    task_t *task = running_task();
-
-    assert(task->uid != KERNEL_USER);
-
-    irqsave_t intr = irqsave();
-    u32 old_pde = task->pde;
-    if (old_pde == KERNEL_PAGE_DIR) {
-        irqrestore(intr);
-        return;
-    }
-
-    // Recursive mappings (0xFFC00000..0xFFFFFFFF) require CR3 == old_pde.
-    assert(get_cr3() == old_pde);
-    assert(memory_page_refcount(old_pde) > 0);
-
-    page_entry_t *pde = get_pde();
-
-    // Release all user-space pages and page tables while CR3 still points to old_pde.
+// Release all user-space data pages and page tables while CR3 == task->pde.
+static void release_user_pages(page_entry_t *pde) {
     for (size_t didx = (sizeof(KERNEL_PAGE_TABLE) / 4); didx < USER_STACK_TOP >> 22; didx++) {
         page_entry_t *dentry = &pde[didx];
         if (!dentry->present)
@@ -654,6 +637,43 @@ void free_pde() {
         put_page(PAGE(dentry->index));
         dentry->present = 0;
     }
+}
+
+void clear_user_space(void) {
+    task_t *task = running_task();
+    assert(task->uid != KERNEL_USER);
+
+    irqsave_t intr = irqsave();
+    u32 cur_pde = task->pde;
+    assert(cur_pde != KERNEL_PAGE_DIR);
+    assert(get_cr3() == cur_pde);
+    assert(memory_page_refcount(cur_pde) > 0);
+
+    release_user_pages(get_pde());
+    if (task->vmap && task->vmap != &kernel_map && task->vmap->bits) {
+        memset(task->vmap->bits, 0, PAGE_SIZE);
+    }
+    set_cr3(cur_pde);
+    irqrestore(intr);
+}
+
+void free_pde() {
+    task_t *task = running_task();
+
+    assert(task->uid != KERNEL_USER);
+
+    irqsave_t intr = irqsave();
+    u32 old_pde = task->pde;
+    if (old_pde == KERNEL_PAGE_DIR) {
+        irqrestore(intr);
+        return;
+    }
+
+    // Recursive mappings (0xFFC00000..0xFFFFFFFF) require CR3 == old_pde.
+    assert(get_cr3() == old_pde);
+    assert(memory_page_refcount(old_pde) > 0);
+
+    release_user_pages(get_pde());
 
     // Switch task->pde and CR3 to KERNEL_PAGE_DIR before freeing old_pde so
     // hardware CR3 never references a freed page and task_activate() can never
@@ -669,9 +689,14 @@ void free_pde() {
 }
 
 
-// copy current pde
+// copy current pde; allocates the new directory page first so OOM never
+// mutates parent PTEs or leaks page reference counts.
 page_entry_t *copy_pde() {
     task_t *task = running_task();
+
+    u32 new_pde_addr = try_alloc_kpage(1);
+    if (!new_pde_addr)
+        return NULL;
 
     page_entry_t *pde = (page_entry_t *)task->pde;
     page_entry_t *dentry = NULL;
@@ -707,7 +732,7 @@ page_entry_t *copy_pde() {
         }
     }
 
-    pde = (page_entry_t *)alloc_kpage(1);    // new pde
+    pde = (page_entry_t *)new_pde_addr;
     memcpy(pde, (void *)task->pde, PAGE_SIZE);   // copy pde
 
     entry = &pde[1023];

@@ -233,5 +233,7 @@ void task_to_user_mode(target_t target);
 
 
 bool task_leader(task_t *task);
+void task_release_fpu(task_t *task);
+void task_release_vmap(task_t *task);
 
 #endif /* XJOS_TASK_H */

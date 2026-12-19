@@ -45,6 +45,7 @@ inode_t *get_free_inode(void) {
 void put_free_inode(inode_t *inode) {
     assert(inode != inode_table);
     assert(inode->count == 0);
+    assert(inode->lock.holder == NULL);
     inode->dev = EOF;
     inode->nr = 0;
     inode->super = NULL;
@@ -114,6 +115,7 @@ void inode_init() {
         inode->super = NULL;
         inode->op = NULL;
         inode->type = FS_TYPE_NONE;
+        mutex_init(&inode->lock);
     }
 }
 

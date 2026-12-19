@@ -70,8 +70,8 @@ void minix_bfree(super_t *super, idx_t idx) {
     idx_t bidx = 2 + desc->imap_blocks;
 
     for (size_t i = 0; i < desc->zmap_blocks; i++) {
-        // 跳到该块位图所覆盖的区间
-        if (idx >= BLOCK_BITS * (i + 1))
+        // 跳到该块位图所覆盖的区间（与 minix_balloc 偏移 firstdatazone - 1 保持一致）
+        if (idx >= BLOCK_BITS * (i + 1) + desc->firstdatazone - 1)
             continue;
 
         buf = bread(super->dev, bidx + i);
@@ -162,6 +162,26 @@ void minix_ifree(super_t *super, idx_t idx) {
     brelse(buf);
 }
 
+// Allocate and zero a new indirect block BEFORE publishing its zone into the
+// parent index slot. On read/init failure, recycle the unpublished zone back
+// to the zone bitmap so neither stale block numbers nor leaked zones remain.
+static buffer_t *minix_alloc_indirect(inode_t *inode, idx_t *out_zone) {
+    idx_t zone = minix_balloc(inode->super);
+    if (zone == EOF)
+        return NULL;
+
+    buffer_t *nbuf = bread(inode->dev, zone);
+    if (!nbuf) {
+        minix_bfree(inode->super, zone);
+        return NULL;
+    }
+
+    memset(nbuf->data, 0, BLOCK_SIZE);
+    bdirty(nbuf, true);
+    *out_zone = zone;
+    return nbuf;
+}
+
 // 获取 inode 第 block 块的索引值
 // 如果不存在 且 create 为 true，则创建
 idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
@@ -169,25 +189,23 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
     if (block < 0 || block >= TOTAL_BLOCK)
         return EOF;
 
-    // 数组索引
-    u16 index = block;
+    mutex_lock(&inode->lock);
 
+    u16 index = (u16)block;
     minix_inode_t *minode = (minix_inode_t *)inode->desc;
-
-    // 数组
     u16 *array = minode->zone;
 
-    // 缓冲区：通过 getblk 安全递增引用计数，避免无锁修改 count
+    // 通过 getblk 安全递增引用计数，避免无锁修改 count
     buffer_t *buf = getblk(inode->buf->dev, inode->buf->block);
+    if (!buf) {
+        mutex_unlock(&inode->lock);
+        return EOF;
+    }
     assert(buf == inode->buf);
 
-    // 当前处理级别
     int level = 0;
-
-    // 当前子级别块数量
     int divider = 1;
 
-    // 直接块
     if (block < DIRECT_BLOCK) {
         goto reckon;
     }
@@ -204,6 +222,7 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
     block -= INDIRECT1_BLOCK;
     if (block >= INDIRECT2_BLOCK) {
         brelse(buf);
+        mutex_unlock(&inode->lock);
         return EOF;
     }
     assert(block < INDIRECT2_BLOCK);
@@ -213,42 +232,85 @@ idx_t minix_bmap(inode_t *inode, idx_t block, bool create) {
 
 reckon:
     for (; level >= 0; level--) {
-        bool created = false;
-        // 如果不存在 且 create 则申请一块文件块
-        if (!array[index] && create) {
-            idx_t zone = minix_balloc(inode->super);
-            if (zone == EOF) {
-                // 磁盘已满：不要把 0xffff 写进 zone 数组
-                brelse(buf);
-                return EOF;
-            }
-            array[index] = zone;
-            bdirty(buf, true);
-            created = true;
-        }
-
-        // 先读取目标块号再释放 buf，避免 brelse 后读取已释放缓冲区
         idx_t next_zone = array[index];
-        brelse(buf);
 
-        // 如果 level == 0 或者 索引不存在，直接返回
-        if (level == 0 || !next_zone) {
+        if (level == 0) {
+            if (!next_zone && create) {
+                idx_t zone = minix_balloc(inode->super);
+                if (zone == EOF) {
+                    brelse(buf);
+                    mutex_unlock(&inode->lock);
+                    return EOF;
+                }
+                if (array[index] == 0) {
+                    array[index] = (u16)zone;
+                    bdirty(buf, true);
+                    next_zone = zone;
+                } else {
+                    // Slot already populated during a concurrent/re-entrant call.
+                    minix_bfree(inode->super, zone);
+                    next_zone = array[index];
+                }
+            }
+            brelse(buf);
+            mutex_unlock(&inode->lock);
             return next_zone;
         }
 
-        // level 不为 0，处理下一级索引；新分配的间接块必须清零
-        buf = bread(inode->dev, next_zone);
-        if (!buf)
-            return EOF;
-        if (created) {
-            memset(buf->data, 0, BLOCK_SIZE);
-            bdirty(buf, true);
+        // level > 0: L2 (level == 2) or L1 (level == 1) indirect block.
+        buffer_t *child = NULL;
+        if (!next_zone) {
+            if (!create) {
+                brelse(buf);
+                mutex_unlock(&inode->lock);
+                return 0;
+            }
+
+            idx_t new_zone = EOF;
+            child = minix_alloc_indirect(inode, &new_zone);
+            if (!child) {
+                // Parent slot was never modified; new_zone (if any) was freed.
+                brelse(buf);
+                mutex_unlock(&inode->lock);
+                return EOF;
+            }
+
+            // Re-check before publishing: only install our initialized block if
+            // the slot is still empty; otherwise discard and recycle it.
+            if (array[index] == 0) {
+                array[index] = (u16)new_zone;
+                bdirty(buf, true);
+                next_zone = new_zone;
+            } else {
+                bdirty(child, false);
+                brelse(child);
+                child = NULL;
+                minix_bfree(inode->super, new_zone);
+                next_zone = array[index];
+            }
         }
-        index = block / divider;
+
+        // Parent slot is now published and next_zone captured; safe to release parent.
+        brelse(buf);
+
+        if (!child) {
+            child = bread(inode->dev, next_zone);
+            if (!child) {
+                mutex_unlock(&inode->lock);
+                return EOF;
+            }
+        }
+
+        buf = child;
+        index = (u16)(block / divider);
         block = block % divider;
         divider /= BLOCK_INDEXES;
         array = (u16 *)buf->data;
     }
+
+    brelse(buf);
+    mutex_unlock(&inode->lock);
+    return EOF;
 }
 
 // 计算 inode nr 对应的块号
@@ -398,54 +460,45 @@ static int minix_read(inode_t *inode, char *data, int len, off_t offset) {
     if (!ISFILE(minode->mode) && !ISDIR(minode->mode))
         return -EINVAL;
 
+    mutex_lock(&inode->lock);
+
     // 如果偏移量超过文件大小，返回 EOF
     if (offset >= minode->size) {
+        mutex_unlock(&inode->lock);
         return EOF;
     }
 
-    // 开始读取的位置
     u32 begin = offset;
-
-    // 剩余字节数
     u32 left = MIN(len, minode->size - offset);
     while (left) {
-        // 找到对应的文件便宜，所在文件块
         idx_t nr = minix_bmap(inode, offset / BLOCK_SIZE, false);
-        if (nr == EOF)
+        if (nr == EOF) {
+            mutex_unlock(&inode->lock);
             return -EIO;
+        }
 
-        // 读取文件块缓冲
-        buffer_t *buf = bread(inode->dev, nr);
-        if (!buf)
-            return -EIO;
-
-        // 文件块中的偏移量
         u32 start = offset % BLOCK_SIZE;
-
-        // 本次需要读取的字节数
         u32 chars = MIN(BLOCK_SIZE - start, left);
 
-        // 更新 偏移量 和 剩余字节数
+        if (nr == 0) {
+            memset(data, 0, chars);
+        } else {
+            buffer_t *buf = bread(inode->dev, nr);
+            if (!buf) {
+                mutex_unlock(&inode->lock);
+                return -EIO;
+            }
+            memcpy(data, buf->data + start, chars);
+            brelse(buf);
+        }
+
         offset += chars;
         left -= chars;
-
-        // 文件块中的指针
-        char *ptr = buf->data + start;
-
-        // 拷贝内容
-        memcpy(data, ptr, chars);
-
-        // 更新缓存位置
         data += chars;
-
-        // 释放文件块缓冲
-        brelse(buf);
     }
 
-    // 更新访问时间
     inode->atime = sys_time();
-
-    // 返回读取数量
+    mutex_unlock(&inode->lock);
     return offset - begin;
 }
 
@@ -470,61 +523,47 @@ static int minix_write(inode_t *inode, char *data, int len, off_t offset) {
     if (!ISFILE(minode->mode))
         return -EISDIR;
 
-    // 开始的位置
-    u32 begin = offset;
+    mutex_lock(&inode->lock);
 
-    // 剩余数量
+    u32 begin = offset;
     u32 left = len;
 
     while (left) {
-        // 找到文件块，若不存在则创建
         idx_t nr = minix_bmap(inode, offset / BLOCK_SIZE, true);
-        if (nr == EOF)
+        if (nr == EOF) {
+            mutex_unlock(&inode->lock);
             return -ENOSPC;
+        }
 
-        // 将读入文件块
         buffer_t *buf = bread(inode->dev, nr);
-        if (!buf)
+        if (!buf) {
+            mutex_unlock(&inode->lock);
             return -EIO;
+        }
         bdirty(buf, true);
 
-        // 块中的偏移量
         u32 start = offset % BLOCK_SIZE;
-        // 文件块中的指针
         char *ptr = buf->data + start;
-
-        // 读取的数量
         u32 chars = MIN(BLOCK_SIZE - start, left);
 
-        // 更新偏移量
         offset += chars;
-
-        // 更新剩余字节数
         left -= chars;
 
-        // 如果偏移量大于文件大小，则更新
         if (offset > minode->size) {
             inode->size = minode->size = offset;
             bdirty(inode->buf, true);
         }
 
-        // 拷贝内容
         memcpy(ptr, data, chars);
-
-        // 更新缓存偏移
         data += chars;
 
-        // 释放文件块
         brelse(buf);
     }
 
-    // 更新修改时间
     minode->mtime = inode->atime = sys_time();
-
-    // TODO: 写入磁盘 ？
     bwrite(inode->buf);
 
-    // 返回写入大小
+    mutex_unlock(&inode->lock);
     return offset - begin;
 }
 
@@ -578,6 +617,8 @@ static int minix_truncate(inode_t *inode) {
         return -EPERM;
     }
 
+    mutex_lock(&inode->lock);
+
     // 释放直接块
     for (size_t i = 0; i < DIRECT_BLOCK; i++) {
         inode_bfree(inode, minode->zone, i, 0);
@@ -596,6 +637,7 @@ static int minix_truncate(inode_t *inode) {
     bdirty(inode->buf, true);
     minode->mtime = sys_time();
     bwrite(inode->buf);
+    mutex_unlock(&inode->lock);
     return EOK;
 }
 

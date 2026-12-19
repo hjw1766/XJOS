@@ -4,6 +4,9 @@
 #include <xjos/types.h>
 #include <xjos/list.h>
 #include <fs/stat.h>
+#ifdef __KERNEL__
+#include <xjos/mutex.h>
+#endif
 
 #define MAXNAMELEN 64
 #define MAX_PATH_LEN 1024
@@ -67,6 +70,9 @@ typedef struct inode_t {
 
     struct super_t *super;   // 超级块
     struct fs_op_t *op;      // 文件系统操作
+#ifdef __KERNEL__
+    mutex_t lock;            // 串行化单 inode 的 bmap/read/write/truncate
+#endif
 } inode_t;
 
 typedef struct super_t {

@@ -177,6 +177,8 @@ $(BUILD_DIR)/lib/libc.o: $(LIB_OBJS)
 	@echo "LD		$<"
 	@$(LD) $(LIB_LDFLAGS) $^ -o $@
 
+.PRECIOUS: $(BUILD_DIR)/user/%.o
+
 $(BUILD_DIR)/user/%.out: \
 	$(BUILD_DIR)/user/%.o \
 	$(BUILD_DIR)/lib/libc.o
@@ -208,6 +210,7 @@ $(BUILD_DIR)/user/busybox/applets/%.o: $(SRC_DIR)/user/builtin/%.c
 BUILTIN_APPS := \
 	$(BUILD_DIR)/user/busybox.out \
 	$(BUILD_DIR)/user/init.out \
+	$(BUILD_DIR)/user/regtest.out \
 
 # 5. 链接内核 (kernel.bin)
 # Section placement is pinned by src/kernel/kernel.ld (see the comment there for the

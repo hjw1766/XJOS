@@ -94,6 +94,7 @@ $(BUILD_DIR)/master.img: $(BUILD_DIR)/boot/boot.bin \
 
 	# init convenience name
 	if [ -f /mnt/bin/init.out ]; then ln -f /mnt/bin/init.out /mnt/bin/init; fi
+	if [ -f /mnt/bin/regtest.out ]; then ln -f /mnt/bin/regtest.out /mnt/bin/regtest; fi
 
 # busybox-style applets (hardlinks)
 	ln -f /mnt/bin/busybox.out /mnt/bin/busybox

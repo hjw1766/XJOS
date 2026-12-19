@@ -1,0 +1,505 @@
+#include <xjos/types.h>
+#include <xjos/stdio.h>
+#include <xjos/stdlib.h>
+#include <xjos/string.h>
+#include <xjos/syscall.h>
+#include <xjos/fcntl.h>
+#include <xjos/errno.h>
+#include <fs/stat.h>
+
+static char *default_envp[] = {
+    "HOME=/",
+    "PATH=/bin",
+    NULL,
+};
+
+static int passed_cnt = 0;
+static int failed_cnt = 0;
+
+static void report_pass(const char *name, const char *detail) {
+    passed_cnt++;
+    printf("@@CASE_PASS:%s:%s@@\n", name, detail);
+}
+
+static void report_fail(const char *name, const char *detail) {
+    failed_cnt++;
+    printf("@@CASE_FAIL:%s:%s@@\n", name, detail);
+}
+
+static int read_all_file(const char *path, char *buf, int maxlen) {
+    fd_t fd = open((char *)path, O_RDONLY, 0);
+    if (fd < 0)
+        return fd;
+    int total = 0;
+    while (total < maxlen - 1) {
+        int n = read(fd, buf + total, maxlen - 1 - total);
+        if (n == 0 || n == EOF)
+            break;
+        if (n < 0) {
+            close(fd);
+            return n;
+        }
+        total += n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    return total;
+}
+
+static void test_fs_crud(void) {
+    const char *path = "/mnt/rt_crud.txt";
+    char buf[128];
+    char msg[128];
+
+    (void)unlink((char *)path);
+
+    fd_t fd = open((char *)path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) {
+        sprintf(msg, "open_create=%d", fd);
+        report_fail("fs_crud", msg);
+        return;
+    }
+    const char *p1 = "alpha_123\n";
+    int w1 = write(fd, (char *)p1, 10);
+    close(fd);
+    if (w1 != 10) {
+        sprintf(msg, "write1=%d", w1);
+        report_fail("fs_crud", msg);
+        return;
+    }
+
+    int r1 = read_all_file(path, buf, sizeof(buf));
+    if (r1 != 10 || strcmp(buf, "alpha_123\n") != 0) {
+        sprintf(msg, "read1=%d", r1);
+        report_fail("fs_crud", msg);
+        return;
+    }
+
+    fd = open((char *)path, O_WRONLY | O_APPEND, 0644);
+    if (fd < 0) {
+        sprintf(msg, "open_append=%d", fd);
+        report_fail("fs_crud", msg);
+        return;
+    }
+    const char *p2 = "beta_456\n";
+    int w2 = write(fd, (char *)p2, 9);
+    close(fd);
+    if (w2 != 9) {
+        sprintf(msg, "write2=%d", w2);
+        report_fail("fs_crud", msg);
+        return;
+    }
+
+    int r2 = read_all_file(path, buf, sizeof(buf));
+    if (r2 != 19 || strcmp(buf, "alpha_123\nbeta_456\n") != 0) {
+        sprintf(msg, "read2=%d", r2);
+        report_fail("fs_crud", msg);
+        return;
+    }
+
+    int ur = unlink((char *)path);
+    if (ur != 0) {
+        sprintf(msg, "unlink=%d", ur);
+        report_fail("fs_crud", msg);
+        return;
+    }
+
+    fd = open((char *)path, O_RDONLY, 0);
+    if (fd >= 0) {
+        close(fd);
+        report_fail("fs_crud", "file_still_exists_after_unlink");
+        return;
+    }
+
+    report_pass("fs_crud", "create_write_read_append_unlink_ok");
+}
+
+static void test_fs_dir(void) {
+    const char *dir = "/mnt/rt_dir";
+    const char *sub = "/mnt/rt_dir/sub.txt";
+    char cwd[128];
+    char msg[128];
+    stat_t st;
+
+    (void)unlink((char *)sub);
+    (void)rmdir((char *)dir);
+
+    int mr = mkdir((char *)dir, 0755);
+    if (mr != 0) {
+        sprintf(msg, "mkdir=%d", mr);
+        report_fail("fs_dir", msg);
+        return;
+    }
+
+    int sr = stat((char *)dir, &st);
+    if (sr != 0 || !ISDIR(st.mode)) {
+        sprintf(msg, "stat=%d_mode=%d", sr, (int)st.mode);
+        report_fail("fs_dir", msg);
+        return;
+    }
+
+    if (chdir((char *)dir) != 0) {
+        report_fail("fs_dir", "chdir_into_dir_failed");
+        return;
+    }
+
+    memset(cwd, 0, sizeof(cwd));
+    if (getcwd(cwd, sizeof(cwd)) < 0 || strcmp(cwd, dir) != 0) {
+        (void)chdir("/");
+        sprintf(msg, "getcwd=%s", cwd);
+        report_fail("fs_dir", msg);
+        return;
+    }
+
+    fd_t fd = open((char *)sub, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) {
+        (void)chdir("/");
+        sprintf(msg, "open_sub=%d", fd);
+        report_fail("fs_dir", msg);
+        return;
+    }
+    (void)write(fd, "x", 1);
+    close(fd);
+
+    (void)chdir("/");
+
+    int rmdir_nonempty = rmdir((char *)dir);
+    if (rmdir_nonempty == 0) {
+        report_fail("fs_dir", "rmdir_nonempty_unexpectedly_succeeded");
+        return;
+    }
+
+    if (unlink((char *)sub) != 0) {
+        report_fail("fs_dir", "unlink_sub_failed");
+        return;
+    }
+
+    int rr = rmdir((char *)dir);
+    if (rr != 0) {
+        sprintf(msg, "rmdir=%d", rr);
+        report_fail("fs_dir", msg);
+        return;
+    }
+
+    if (stat((char *)dir, &st) == 0) {
+        report_fail("fs_dir", "dir_still_exists_after_rmdir");
+        return;
+    }
+
+    report_pass("fs_dir", "mkdir_chdir_nonempty_rmdir_ok");
+}
+
+static void test_fs_pipe_eof(void) {
+    fd_t p[2];
+    char msg[128];
+    const int total_bytes = 8192;
+
+    if (pipe(p) != 0) {
+        report_fail("fs_pipe_eof", "pipe_failed");
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(p[0]);
+        close(p[1]);
+        report_fail("fs_pipe_eof", "fork_failed");
+        return;
+    }
+
+    if (pid == 0) {
+        close(p[0]);
+        char wbuf[512];
+        int sent = 0;
+        while (sent < total_bytes) {
+            int chunk = total_bytes - sent;
+            if (chunk > (int)sizeof(wbuf))
+                chunk = (int)sizeof(wbuf);
+            for (int i = 0; i < chunk; i++) {
+                wbuf[i] = (char)(((sent + i) * 31 + 7) & 0x7f);
+            }
+            int w = write(p[1], wbuf, chunk);
+            if (w <= 0) {
+                close(p[1]);
+                exit(10);
+            }
+            sent += w;
+        }
+        close(p[1]);
+        exit(0);
+    }
+
+    close(p[1]);
+    char rbuf[512];
+    int got = 0;
+    int mismatch = 0;
+    int eof_seen = 0;
+
+    while (1) {
+        int n = read(p[0], rbuf, sizeof(rbuf));
+        if (n < 0) {
+            close(p[0]);
+            int32 st = 0;
+            (void)waitpid(pid, &st);
+            sprintf(msg, "read_err=%d", n);
+            report_fail("fs_pipe_eof", msg);
+            return;
+        }
+        if (n == 0) {
+            eof_seen = 1;
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            char expect = (char)(((got + i) * 31 + 7) & 0x7f);
+            if (rbuf[i] != expect)
+                mismatch++;
+        }
+        got += n;
+    }
+    close(p[0]);
+
+    int32 st = -1;
+    pid_t wr = waitpid(pid, &st);
+    if (!eof_seen || got != total_bytes || mismatch != 0 || wr != pid || st != 0) {
+        sprintf(msg, "eof=%d_got=%d_mm=%d_wr=%d_st=%d", eof_seen, got, mismatch, wr, st);
+        report_fail("fs_pipe_eof", msg);
+        return;
+    }
+
+    report_pass("fs_pipe_eof", "8192B_transfer_and_eof_ok");
+}
+
+static void test_fs_pipe_epipe(void) {
+    fd_t p[2];
+    char msg[128];
+
+    if (pipe(p) != 0) {
+        report_fail("fs_pipe_epipe", "pipe_failed");
+        return;
+    }
+    close(p[0]);
+    int w = write(p[1], "z", 1);
+    close(p[1]);
+
+    if (w != -EPIPE) {
+        sprintf(msg, "write_ret=%d_expect=%d", w, -EPIPE);
+        report_fail("fs_pipe_epipe", msg);
+        return;
+    }
+
+    report_pass("fs_pipe_epipe", "closed_reader_returns_epipe");
+}
+
+static void test_proc_fork_exec_wait(char **envp) {
+    const char *out_path = "/mnt/rt_exec.txt";
+    char buf[64];
+    char msg[128];
+
+    (void)unlink((char *)out_path);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        report_fail("proc_fork_exec_wait", "fork_failed");
+        return;
+    }
+
+    if (pid == 0) {
+        fd_t fd = open((char *)out_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd < 0)
+            exit(91);
+        if (dup2(fd, STDOUT_FILENO) < 0)
+            exit(92);
+        close(fd);
+
+        char *echo_argv[] = {"echo", "FORK_EXEC_OK", NULL};
+        execve("/bin/echo", echo_argv, envp);
+        exit(93);
+    }
+
+    int32 st = -1;
+    pid_t wr = waitpid(pid, &st);
+    int r = read_all_file(out_path, buf, sizeof(buf));
+    (void)unlink((char *)out_path);
+
+    if (wr != pid || st != 0 || r != 13 || strcmp(buf, "FORK_EXEC_OK\n") != 0) {
+        sprintf(msg, "wr=%d_pid=%d_st=%d_r=%d", wr, pid, st, r);
+        report_fail("proc_fork_exec_wait", msg);
+        return;
+    }
+
+    report_pass("proc_fork_exec_wait", "fork_exec_echo_waitpid_ok");
+}
+
+static void test_proc_exit_status(char **envp) {
+    char msg[128];
+    const int codes[4] = {0, 7, 42, 123};
+
+    for (int i = 0; i < 4; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            report_fail("proc_exit_status", "fork_failed");
+            return;
+        }
+        if (pid == 0) {
+            exit(codes[i]);
+        }
+        int32 st = -999;
+        pid_t wr = waitpid(pid, &st);
+        if (wr != pid || st != codes[i]) {
+            sprintf(msg, "direct_code=%d_wr=%d_st=%d", codes[i], wr, st);
+            report_fail("proc_exit_status", msg);
+            return;
+        }
+    }
+
+    const char *exec_codes[2] = {"42", "9"};
+    const int exec_expect[2] = {42, 9};
+    for (int i = 0; i < 2; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            report_fail("proc_exit_status", "fork_exec_failed");
+            return;
+        }
+        if (pid == 0) {
+            char *argv[] = {"regtest", "_exit", (char *)exec_codes[i], NULL};
+            execve("/bin/regtest", argv, envp);
+            exit(99);
+        }
+        int32 st = -999;
+        pid_t wr = waitpid(pid, &st);
+        if (wr != pid || st != exec_expect[i]) {
+            sprintf(msg, "exec_code=%d_wr=%d_st=%d", exec_expect[i], wr, st);
+            report_fail("proc_exit_status", msg);
+            return;
+        }
+    }
+
+    report_pass("proc_exit_status", "direct_0_7_42_123_and_exec_42_9_ok");
+}
+
+static void test_proc_waitpid_order(void) {
+    char msg[128];
+
+    pid_t pid_a = fork();
+    if (pid_a < 0) {
+        report_fail("proc_waitpid_order", "fork_a_failed");
+        return;
+    }
+    if (pid_a == 0) {
+        sleep(150);
+        exit(11);
+    }
+
+    pid_t pid_b = fork();
+    if (pid_b < 0) {
+        int32 dummy = 0;
+        (void)waitpid(pid_a, &dummy);
+        report_fail("proc_waitpid_order", "fork_b_failed");
+        return;
+    }
+    if (pid_b == 0) {
+        exit(22);
+    }
+
+    int32 st_b = -1, st_a = -1;
+    pid_t wr_b = waitpid(pid_b, &st_b);
+    pid_t wr_a = waitpid(pid_a, &st_a);
+
+    if (wr_b != pid_b || st_b != 22 || wr_a != pid_a || st_a != 11) {
+        sprintf(msg, "b=(%d,%d)_a=(%d,%d)", wr_b, st_b, wr_a, st_a);
+        report_fail("proc_waitpid_order", msg);
+        return;
+    }
+
+    report_pass("proc_waitpid_order", "selective_waitpid_order_ok");
+}
+
+static void test_proc_waitpid_nochild(void) {
+    char msg[128];
+    int32 st = 0;
+    pid_t wr = waitpid(-1, &st);
+    if (wr >= 0) {
+        sprintf(msg, "unexpected_wr=%d", wr);
+        report_fail("proc_waitpid_nochild", msg);
+        return;
+    }
+    report_pass("proc_waitpid_nochild", "no_child_returns_negative");
+}
+
+static void test_proc_sleep_wakeup(void) {
+    char msg[128];
+
+    time_t t0 = time();
+    sleep(1500);
+    time_t t1 = time();
+    long dt = (long)(t1 - t0);
+
+    if (dt < 1 || dt > 10) {
+        sprintf(msg, "sleep_dt=%d", (int)dt);
+        report_fail("proc_sleep_wakeup", msg);
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        report_fail("proc_sleep_wakeup", "fork_failed");
+        return;
+    }
+    if (pid == 0) {
+        sleep(400);
+        exit(19);
+    }
+
+    int32 st = -1;
+    pid_t wr = waitpid(pid, &st);
+    if (wr != pid || st != 19) {
+        sprintf(msg, "child_sleep_wr=%d_st=%d", wr, st);
+        report_fail("proc_sleep_wakeup", msg);
+        return;
+    }
+
+    sprintf(msg, "parent_dt=%ds_child_sleep_st=19", (int)dt);
+    report_pass("proc_sleep_wakeup", msg);
+}
+
+int main(int argc, char **argv, char **envp) {
+    char **use_envp = envp ? envp : default_envp;
+
+    if (argc < 2) {
+        printf("usage: regtest <fs|proc|_exit|_stderr>\n");
+        return 2;
+    }
+
+    if (strcmp(argv[1], "_exit") == 0) {
+        return (argc >= 3) ? atoi(argv[2]) : 0;
+    }
+
+    if (strcmp(argv[1], "_stderr") == 0) {
+        const char *text = (argc >= 3) ? argv[2] : "ERR_DEFAULT";
+        write(STDERR_FILENO, (char *)text, (int)strlen(text));
+        write(STDERR_FILENO, "\n", 1);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "fs") == 0) {
+        test_fs_crud();
+        test_fs_dir();
+        test_fs_pipe_eof();
+        test_fs_pipe_epipe();
+        printf("@@SUITE_SUMMARY:fs:%d:%d@@\n", passed_cnt, failed_cnt);
+        return failed_cnt ? 1 : 0;
+    }
+
+    if (strcmp(argv[1], "proc") == 0) {
+        test_proc_fork_exec_wait(use_envp);
+        test_proc_exit_status(use_envp);
+        test_proc_waitpid_order();
+        test_proc_waitpid_nochild();
+        test_proc_sleep_wakeup();
+        printf("@@SUITE_SUMMARY:proc:%d:%d@@\n", passed_cnt, failed_cnt);
+        return failed_cnt ? 1 : 0;
+    }
+
+    printf("regtest: unknown suite %s\n", argv[1]);
+    return 2;
+}

@@ -8,6 +8,8 @@
 #include <xjos/task.h>
 #include <xjos/stdlib.h>
 #include <xjos/mutex.h>
+#include <xjos/completion.h>
+#include <xjos/timer.h>
 #include <xjos/errno.h>
 #include <hardware/io.h>
 #include <hardware/sb16.h>
@@ -17,7 +19,6 @@
 #include <fs/stat.h>
 #include <fs/fs.h>
 
-
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
 
 #define SB_MIXER 0x224      // DSP 混合器端口
@@ -25,8 +26,8 @@
 #define SB_RESET 0x226      // DSP 重置
 #define SB_READ 0x22A       // DSP 读
 #define SB_WRITE 0x22C      // DSP 写
-#define SB_STATE 0x22E      // DSP 读状态
-#define SB_INTR16 0x22F     // DSP 16 位中断响应
+#define SB_STATE 0x22E      // DSP 读状态 (8-bit IRQ ack)
+#define SB_INTR16 0x22F     // DSP 16 位中断响应 (16-bit IRQ ack)
 
 #define CMD_STC 0x40  // Set Time Constant
 #define CMD_SOSR 0x41 // Set Output Sample Rate
@@ -48,11 +49,9 @@
 #define CMD_RP8 0xD4     // Resume playback of 8 bit channel
 #define CMD_SP16 0xD5    // Stop playing 16 bit channel
 #define CMD_RP16 0xD6    // Resume playback of 16 bit channel
-#define CMD_VERSION 0xE1 // Turn speaker off
+#define CMD_VERSION 0xE1 // DSP version
 
 #define MODE_MONO8 0x00
-// #define MODE_STEREO8 0x20
-// #define MODE_MONO16 0x10
 #define MODE_STEREO16 0x30
 
 #define STATUS_READ 0x80  // read buffer status
@@ -63,41 +62,62 @@
 
 #define SAMPLE_RATE 44100 // 采样率
 
+#define SB16_IO_TIMEOUT 1000
+#define SB16_WAIT_TIMEOUT 5000
+#define SB16_POLL_SPINS 256
+
 typedef struct sb_t {
-    task_t *waiter;
+    completion_t comp;
     mutex_t lock;
     char *addr; // DMA 地址
-    u8 mode;    //  DMA 模式
+    u8 mode;    // DMA 模式
     u8 channel; // DMA 通道
 } sb_t;
 
 static sb_t sb16;
 
+static void sb_sleep_ms(u32 ms) {
+    irqsave_t saved = irqsave();
+    task_sleep(ms);
+    irqrestore(saved);
+}
+
 static void sb_handler(int vector) {
     send_eoi(vector);
     sb_t *sb = &sb16;
 
-    inb(SB_INTR16); // 读取中断状态寄存器以清除中断
-
-    u8 state = inb(SB_STATE);
+    inb(SB_INTR16); // 读取 16 位中断状态寄存器以清除中断
+    u8 state = inb(SB_STATE); // 读取 8 位中断状态寄存器以清除中断
 
     LOGK("SB16 interrupt: state=0x%02x\n", state);
-    if (sb->waiter) {
-        task_unblock(sb->waiter, EOK);
-        sb->waiter = NULL;
+    completion_complete(&sb->comp, state);
+}
+
+static err_t sb_reset(sb_t *sb) {
+    (void)sb;
+    outb(SB_RESET, 1); // 发送复位命令
+    sb_sleep_ms(1);
+    outb(SB_RESET, 0); // 结束复位
+
+    u32 expire = (u32)timer_expire_jiffies(SB16_IO_TIMEOUT);
+    while (true) {
+        for (int i = 0; i < SB16_POLL_SPINS; i++) {
+            if (inb(SB_STATE) & STATUS_READ) {
+                u8 state = inb(SB_READ);
+                LOGK("SB16 reset: state=0x%02x\n", state);
+                return state == 0xAA ? EOK : -EIO;
+            }
+        }
+        if (timer_is_expires(expire)) {
+            LOGK("SB16 reset timeout\n");
+            return -ETIME;
+        }
+        sb_sleep_ms(1);
     }
 }
 
-static void sb_reset(sb_t *sb) {
-    outb(SB_RESET, 1); // 发送复位命令
-    task_sleep(1);
-    outb(SB_RESET, 0); // 结束复位
-
-    u8 state = inb(SB_READ);
-    LOGK("SB16 reset: state=0x%02x\n", state);
-}
-
 static void sb_intr_irq(sb_t *sb) {
+    (void)sb;
     outb(SB_MIXER, 0x80);
     u8 data = inb(SB_MIXER_DATA);
     if (data != 2) {
@@ -106,21 +126,19 @@ static void sb_intr_irq(sb_t *sb) {
     }
 }
 
-static void sb_out(u8 cmd) {
-    while (inb(SB_WRITE) & 128)
-        ;
-    outb(SB_WRITE, cmd);
-}
-
-static void sb_turn(sb_t *sb, bool on) {
-    if (on)
-        sb_out(CMD_ON);
-    else
-        sb_out(CMD_OFF);
-}
-
-static u32 sb_time_constant(u8 channels, u16 sample) {
-    return 65536 - (256000000 / (channels * sample));
+static err_t sb_out(u8 cmd) {
+    u32 expire = (u32)timer_expire_jiffies(SB16_IO_TIMEOUT);
+    while (true) {
+        for (int i = 0; i < SB16_POLL_SPINS; i++) {
+            if (!(inb(SB_WRITE) & STATUS_WRITE)) {
+                outb(SB_WRITE, cmd);
+                return EOK;
+            }
+        }
+        if (timer_is_expires(expire))
+            return -ETIME;
+        sb_sleep_ms(1);
+    }
 }
 
 static void sb_set_volume(u8 level) {
@@ -129,74 +147,137 @@ static void sb_set_volume(u8 level) {
     outb(SB_MIXER_DATA, level);
 }
 
+static void sb_abort_playback(sb_t *sb) {
+    // Mask ISA DMA first so the controller cannot keep reading DMA_BUF_ADDR
+    isa_dma_mask(sb->channel, false);
+    (void)sb_out(sb->mode == MODE_MONO8 ? CMD_SP8 : CMD_SP16);
+    if (sb_reset(sb) == EOK)
+        sb_intr_irq(sb);
+    inb(SB_INTR16);
+    inb(SB_STATE);
+    completion_disarm(&sb->comp);
+}
+
 int sb16_ioctl(sb_t *sb, int cmd, void *args, int flags) {
+    (void)flags;
+    err_t ret = EOK;
+
+    mutex_lock(&sb->lock);
     switch (cmd) {
-    // 设置 tty 参数
     case SB16_CMD_ON:
-        sb_reset(sb);    // 重置 DSP
-        sb_intr_irq(sb); // 设置中断
-        sb_out(CMD_ON);  // 打开声霸卡
-        return EOK;
+        isa_dma_mask(sb->channel, false);
+        completion_disarm(&sb->comp);
+        ret = sb_reset(sb); // 重置 DSP
+        if (ret == EOK) {
+            sb_intr_irq(sb); // 设置中断
+            ret = sb_out(CMD_ON); // 打开声霸卡
+        }
+        break;
     case SB16_CMD_OFF:
-        sb_out(CMD_OFF); // 关闭声霸卡
-        return EOK;
+        isa_dma_mask(sb->channel, false);
+        completion_disarm(&sb->comp);
+        ret = sb_out(CMD_OFF); // 关闭声霸卡
+        break;
     case SB16_CMD_MONO8:
+        isa_dma_mask(sb->channel, false);
         sb->mode = MODE_MONO8;
         sb->channel = 1;
+        isa_dma_mask(sb->channel, false);
         isa_dma_reset(sb->channel);
-        return EOK;
+        break;
     case SB16_CMD_STEREO16:
+        isa_dma_mask(sb->channel, false);
         sb->mode = MODE_STEREO16;
         sb->channel = 5;
+        isa_dma_mask(sb->channel, false);
         isa_dma_reset(sb->channel);
-        return EOK;
+        break;
     case SB16_CMD_VOLUME:
         sb_set_volume((u8)(u32)args);
-        return EOK;
+        break;
     default:
+        ret = -EINVAL;
         break;
     }
-    return -EINVAL;
+    mutex_unlock(&sb->lock);
+    return ret;
 }
 
 int sb16_write(sb_t *sb, char *data, size_t size) {
+    if (size == 0)
+        return 0;
+    if (size > DMA_BUF_SIZE)
+        return -EINVAL;
+
     mutex_lock(&sb->lock);
-    assert(size <= DMA_BUF_SIZE);
-    memcpy(sb->addr, data, size);
 
-    isa_dma_mask(sb->channel, false);
-
-    isa_dma_addr(sb->channel, sb->addr);
-    isa_dma_size(sb->channel, size);
-
-    // 设置采样率
-    sb_out(CMD_SOSR);                  // 44100 = 0xAC44
-    sb_out((SAMPLE_RATE >> 8) & 0xFF); // 0xAC
-    sb_out(SAMPLE_RATE & 0xFF);        // 0x44
-
-    if (sb->mode == MODE_MONO8) {
-        isa_dma_mode(sb->channel, DMA_MODE_SINGLE | DMA_MODE_WRITE);
-        sb_out(CMD_SINGLE_OUT8);
-        sb_out(MODE_MONO8);
-    } else {
-        isa_dma_mode(sb->channel, DMA_MODE_SINGLE | DMA_MODE_WRITE);
-        sb_out(CMD_SINGLE_OUT16);
-        sb_out(MODE_STEREO16);
-        size >>= 2; // size /= 4
+    size_t samples = size;
+    if (sb->mode != MODE_MONO8) {
+        if (size < 4) {
+            mutex_unlock(&sb->lock);
+            return -EINVAL;
+        }
+        samples = size >> 2;
     }
 
-    sb_out((size - 1) & 0xFF);
-    sb_out(((size - 1) >> 8) & 0xFF);
+    // Ensure DMA is masked before overwriting the bounce buffer
+    isa_dma_mask(sb->channel, false);
+    memcpy(sb->addr, data, size);
+
+    isa_dma_reset(sb->channel);
+    isa_dma_addr(sb->channel, sb->addr);
+    isa_dma_size(sb->channel, size);
+    isa_dma_mode(sb->channel, DMA_MODE_SINGLE | DMA_MODE_WRITE);
+
+    // 设置采样率
+    err_t ret = sb_out(CMD_SOSR);                  // 44100 = 0xAC44
+    if (ret == EOK) ret = sb_out((SAMPLE_RATE >> 8) & 0xFF); // 0xAC
+    if (ret == EOK) ret = sb_out(SAMPLE_RATE & 0xFF);        // 0x44
+
+    if (ret == EOK) {
+        if (sb->mode == MODE_MONO8) {
+            ret = sb_out(CMD_SINGLE_OUT8);
+            if (ret == EOK) ret = sb_out(MODE_MONO8);
+        } else {
+            ret = sb_out(CMD_SINGLE_OUT16);
+            if (ret == EOK) ret = sb_out(MODE_STEREO16);
+        }
+    }
+
+    if (ret < EOK) {
+        sb_abort_playback(sb);
+        mutex_unlock(&sb->lock);
+        return ret;
+    }
+
+    // Arm completion before sending transfer length and unmasking DMA
+    completion_reinit(&sb->comp);
+
+    ret = sb_out((u8)((samples - 1) & 0xFF));
+    if (ret == EOK)
+        ret = sb_out((u8)(((samples - 1) >> 8) & 0xFF));
+    if (ret < EOK) {
+        sb_abort_playback(sb);
+        mutex_unlock(&sb->lock);
+        return ret;
+    }
 
     isa_dma_mask(sb->channel, true);
 
-    assert(sb->waiter == NULL);
-    sb->waiter = running_task();
-    assert(task_block(sb->waiter, NULL, TASK_BLOCKED, TIMELESS) == EOK);
+    ret = completion_wait(&sb->comp, SB16_WAIT_TIMEOUT, NULL);
 
-rollback:
+    // Always mask DMA before returning so the next write cannot race with hardware
+    isa_dma_mask(sb->channel, false);
+
+    if (ret < EOK) {
+        LOGK("SB16 playback wait failed: %d\n", ret);
+        sb_abort_playback(sb);
+        mutex_unlock(&sb->lock);
+        return ret;
+    }
+
     mutex_unlock(&sb->lock);
-    return size;
+    return (int)size;
 }
 
 void sb16_init() {
@@ -208,6 +289,7 @@ void sb16_init() {
     sb->mode = MODE_STEREO16;
     sb->channel = 5;
     mutex_init(&sb->lock);
+    completion_init(&sb->comp);
 
     set_interrupt_handler(IRQ_SB16, sb_handler);
     set_interrupt_mask(IRQ_SB16, true);

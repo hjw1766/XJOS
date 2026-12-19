@@ -37,6 +37,7 @@ def main():
         ("proccheck", "proccheck.py", args.build),
         ("irqcheck", "irqcheck.py", args.irq_build),
         ("waitcheck", "waitcheck.py", args.irq_build),
+        ("iocheck", "iocheck.py", args.irq_build),
     )
 
     tools_dir = os.path.dirname(os.path.abspath(__file__))

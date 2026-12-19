@@ -67,6 +67,10 @@ waitcheck: selftest-image
 irqcheck: selftest-image
 	@python3 tools/irqcheck.py --build $(IRQTEST_BUILD_DIR)
 
+.PHONY: iocheck
+iocheck: selftest-image
+	@python3 tools/iocheck.py --build $(IRQTEST_BUILD_DIR)
+
 # Both image recipes use /dev/loop0 and /mnt.
 .NOTPARALLEL: regression
 .PHONY: regression
@@ -93,3 +97,34 @@ serial-tx-test: tools/serial_tx_test.c $(BUILD_DIR)/kernel/driver/serial.o \
 		-I$(SRC_DIR)/include -D__KERNEL__ $^ -o $(BUILD_DIR)/serial-tx-test
 	@timeout 5 $(BUILD_DIR)/serial-tx-test
 	@echo "PASS [serial-tx-test]: 6 simulated TX scenarios x 100, both IF states"
+
+# Optional Linux/i386 host tests with deterministic hardware fault injection.
+.PHONY: device-io-test
+device-io-test: tools/device_io_test.c \
+                $(BUILD_DIR)/kernel/sync/completion.o \
+                $(BUILD_DIR)/kernel/sync/wait.o \
+                $(BUILD_DIR)/kernel/sync/mutex.o \
+                $(BUILD_DIR)/kernel/sync/semaphore.o \
+                $(BUILD_DIR)/kernel/driver/ide_core.o \
+                $(BUILD_DIR)/kernel/driver/ide_pio.o \
+                $(BUILD_DIR)/kernel/driver/ide_dma.o \
+                $(BUILD_DIR)/kernel/driver/floppy.o \
+                $(BUILD_DIR)/kernel/driver/sb16.o \
+                $(BUILD_DIR)/kernel/driver/device.o \
+                $(BUILD_DIR)/kernel/common/string.o
+	@$(CC) -m32 -ffreestanding -nostdlib -static -fno-pie -no-pie -fno-stack-protector \
+		-I$(SRC_DIR)/include -D__KERNEL__ $^ -o $(BUILD_DIR)/device-io-test
+	@timeout 5 $(BUILD_DIR)/device-io-test
+	@echo "PASS [device-io-test]: completion, IDE PIO/DMA, floppy, SB16 and request queue fault injection"
+
+.PHONY: buffer-cache-test
+buffer-cache-test: tools/buffer_cache_test.c \
+                   $(BUILD_DIR)/kernel/fs/buffer.o \
+                   $(BUILD_DIR)/kernel/sync/mutex.o \
+                   $(BUILD_DIR)/kernel/sync/semaphore.o \
+                   $(BUILD_DIR)/kernel/sync/wait.o \
+                   $(BUILD_DIR)/kernel/common/string.o
+	@$(CC) -m32 -ffreestanding -nostdlib -static -fno-pie -no-pie -fno-stack-protector \
+		-I$(SRC_DIR)/include -D__KERNEL__ $^ -o $(BUILD_DIR)/buffer-cache-test
+	@timeout 10 $(BUILD_DIR)/buffer-cache-test
+	@echo "PASS [buffer-cache-test]: concurrent cache miss, exhaustion, relay, dirty eviction and bsync"

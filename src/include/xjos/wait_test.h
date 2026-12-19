@@ -13,6 +13,16 @@ enum {
     TEST_COM2_RX,
     TEST_COM2_RLOCK,
     TEST_COM2_IDLE,
+    TEST_COMP_CORE = 32,
+    TEST_IO_IDLE,
+    TEST_BUF_CORE,
+    TEST_BUF_EXHAUST_BEGIN,
+    TEST_BUF_EXHAUST_MISS,
+    TEST_BUF_WAITERS,
+    TEST_BUF_HIT_CHECK,
+    TEST_BUF_RELEASE_ONE,
+    TEST_BUF_EXHAUST_END,
+    TEST_BUF_SAME_BLOCK,
     TEST_PIPE_PEERS = 64, // add fd, query number waiting at the opposite end
 };
 
@@ -21,6 +31,9 @@ int wait_test_command(u32 cmd);
 int keyboard_test_readers(void);
 int serial_test_status(u32 cmd);
 int pipe_test_peers(fd_t fd);
+int device_test_all_idle(void);
+int ide_test_all_idle(void);
+int buffer_test_command(u32 cmd);
 #endif
 #endif
 #endif

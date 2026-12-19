@@ -851,6 +851,22 @@ int main(int argc, char **argv, char **envp) {
         extern int run_wait_tests(void);
         return run_wait_tests();
     }
+    if (strcmp(argv[1], "io") == 0) {
+        extern int run_io_tests(void);
+        return run_io_tests();
+    }
+    if (strcmp(argv[1], "io_persist_write") == 0) {
+        extern int run_io_persist_write(void);
+        return run_io_persist_write();
+    }
+    if (strcmp(argv[1], "io_persist_verify") == 0) {
+        extern int run_io_persist_verify(void);
+        return run_io_persist_verify();
+    }
+    if (strcmp(argv[1], "devhw") == 0) {
+        extern int run_devhw_tests(void);
+        return run_devhw_tests();
+    }
 #endif
 
     if (strcmp(argv[1], "proc") == 0) {

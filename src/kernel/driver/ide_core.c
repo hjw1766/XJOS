@@ -442,3 +442,23 @@ void ide_init() {
 
     ide_install();
 }
+
+#ifdef XJOS_KERNEL_SELFTEST
+int ide_test_all_idle(void) {
+    irqsave_t saved = irqsave();
+    for (size_t i = 0; i < IDE_CTRL_NR; i++) {
+        ide_ctrl_t *ctrl = &controllers[i];
+        ide_completion_t *icomp = &completions[i];
+        if (ctrl->lock.holder != NULL ||
+            icomp->dma ||
+            completion_armed(&icomp->comp) ||
+            completion_done(&icomp->comp) ||
+            !wait_queue_empty(&icomp->comp.waiters)) {
+            irqrestore(saved);
+            return -EBUSY;
+        }
+    }
+    irqrestore(saved);
+    return EOK;
+}
+#endif

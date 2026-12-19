@@ -220,3 +220,22 @@ err_t device_request(dev_t dev, void *buf, u8 count, idx_t idx, int flags, u32 t
 
     return ret;
 }
+
+#ifdef XJOS_KERNEL_SELFTEST
+int device_test_all_idle(void) {
+    irqsave_t saved = irqsave();
+    for (size_t i = 1; i < DEVICE_NR; i++) {
+        device_t *dev = &devices[i];
+        if (dev->type != DEV_BLOCK)
+            continue;
+        if (dev->active_req != NULL ||
+            !list_empty(&dev->request_list) ||
+            !list_empty(&dev->wait_list)) {
+            irqrestore(saved);
+            return -EBUSY;
+        }
+    }
+    irqrestore(saved);
+    return EOK;
+}
+#endif

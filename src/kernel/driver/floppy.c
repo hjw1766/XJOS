@@ -9,11 +9,11 @@
 #include <xjos/task.h>
 #include <xjos/errno.h>
 #include <xjos/mutex.h>
+#include <xjos/completion.h>
 #include <xjos/memory.h>
 #include <drivers/device.h>
 #include <hardware/isa.h>
 #include <xjos/timer.h>
-
 
 #define LOGK(fmt, args...) DEBUGK(fmt, ##args)
 
@@ -26,6 +26,7 @@
 #define FDC_WAIT_TIMEOUT 10000
 #define FDC_MOTOR_WAITING 1     // 这里等待时间实际可能太小，但在模拟器中无关
 #define FDC_MOTOR_TIMEOUT 10000 // 超时未使用软盘，则关闭马达
+#define FDC_POLL_SPINS 256
 
 #define FDC_DOR 0x3F2  // Digital Output Register
 #define FDC_MSR 0x3F4  // Main Status Register (input)
@@ -75,7 +76,8 @@
 
 #define SECTOR_SIZE 512
 
-#define DMA_BUF_ADDR 0x98000 // 不能跨越 64K 边界
+#define DMA_BUF_ADDR 0x98000 // 不能跨越 64K 边界 (0x98000..0xA0000 = 32KB)
+#define DMA_BUF_SIZE 0x8000
 
 #define RESULT_NR 8
 
@@ -91,9 +93,9 @@ typedef struct fdresult_t {
 } fdresult_t;
 
 typedef struct floppy_t {
-    task_t *waiter; // 等待进程
-    timer_t *timer; // 定时器
-    mutex_t lock;    // 锁
+    completion_t comp; // 命令完成通知
+    timer_t *timer;    // 马达延时关闭定时器
+    mutex_t lock;      // 控制器操作互斥锁
     bool ready;
 
     char name[8];
@@ -128,18 +130,20 @@ typedef struct floppy_t {
 static floppy_t floppy;
 
 static err_t fd_setup(floppy_t *fd);
+static err_t fd_reset(floppy_t *fd);
+
+static void fd_sleep_ms(u32 ms) {
+    irqsave_t saved = irqsave();
+    task_sleep(ms);
+    irqrestore(saved);
+}
 
 // 软盘中断处理函数
 static void fd_handler(int vector) {
     send_eoi(vector); // 发送中断结束信号；
     LOGK("floppy handler ....\n");
 
-    floppy_t *fd = &floppy;
-
-    if (fd->waiter) {
-        task_unblock(fd->waiter, EOK);
-        fd->waiter = NULL;
-    }
+    completion_complete(&floppy.comp, 0);
 }
 
 // 获得软盘驱动器类型
@@ -149,64 +153,77 @@ static u8 fd_type() {
 }
 
 static err_t fd_outb(u8 byte) {
-    u32 expire = timer_expire_jiffies(FDC_OUTB_TIMEOUT);
-
-    extern u32 jiffies;
-
+    u32 expire = (u32)timer_expire_jiffies(FDC_OUTB_TIMEOUT);
     while (true) {
+        for (int i = 0; i < FDC_POLL_SPINS; i++) {
+            u8 msr = inb(FDC_MSR) & (MSR_READY | MSR_DIO);
+            if (msr == MSR_READY) {
+                outb(FDC_DATA, byte);
+                return EOK;
+            }
+        }
         if (timer_is_expires(expire))
             return -ETIME;
-        u8 msr = inb(FDC_MSR) & (MSR_READY | MSR_DIO);
-        if (msr == MSR_READY) {
-            outb(FDC_DATA, byte);
-            return EOK;
-        }
-        task_yield();
+        fd_sleep_ms(1);
     }
 }
 
 static err_t fd_inb() {
-    u32 expire = timer_expire_jiffies(FDC_INB_TIMEOUT);
+    u32 expire = (u32)timer_expire_jiffies(FDC_INB_TIMEOUT);
     while (true) {
+        for (int i = 0; i < FDC_POLL_SPINS; i++) {
+            u8 msr = inb(FDC_MSR) & (MSR_READY | MSR_DIO | MSR_BUSY);
+            if (msr == (MSR_READY | MSR_DIO | MSR_BUSY))
+                return inb(FDC_DATA) & 0xFF;
+        }
         if (timer_is_expires(expire))
             return -ETIME;
-        u8 msr = inb(FDC_MSR) & (MSR_READY | MSR_DIO | MSR_BUSY);
-        if (msr == (MSR_READY | MSR_DIO | MSR_BUSY))
-            return inb(FDC_DATA) & 0xFF;
-        task_yield();
+        fd_sleep_ms(1);
     }
 }
 
-// 等待中断
-static err_t fd_wait(floppy_t *fd) {
-    assert(!fd->waiter);
-    fd->waiter = running_task();
-    return task_block(fd->waiter, NULL, TASK_BLOCKED, FDC_WAIT_TIMEOUT);
-}
-
 // 得到执行的结果
-static void fd_result(floppy_t *fd, bool sensei) {
+static err_t fd_result(floppy_t *fd, bool sensei) {
     int n = 0;
+    u32 expire = (u32)timer_expire_jiffies(FDC_INB_TIMEOUT);
+
     while (n < 7) {
         u8 msr = inb(FDC_MSR) & (MSR_READY | MSR_DIO | MSR_BUSY);
         if (msr == MSR_READY) {
             break;
         }
         if (msr == (MSR_READY | MSR_DIO | MSR_BUSY)) {
-            fd->st[n++] = fd_inb();
+            err_t val = fd_inb();
+            if (val < EOK)
+                return val;
+            fd->st[n++] = (u8)val;
+            continue;
         }
+        if (timer_is_expires(expire))
+            return -ETIME;
+        fd_sleep_ms(1);
     }
 
     if (sensei) {
         // Send a "sense interrupt status" command
-        fd_outb(CMD_SENSEI);
-        fd->st0 = fd_inb();
-        fd->track = fd_inb();
+        err_t rc = fd_outb(CMD_SENSEI);
+        if (rc < EOK)
+            return rc;
+        err_t st0 = fd_inb();
+        if (st0 < EOK)
+            return st0;
+        err_t track = fd_inb();
+        if (track < EOK)
+            return track;
+        fd->st0 = (u8)st0;
+        fd->track = (u8)track;
     }
 
     // Check for disk changed
     if (inb(FDC_DIR) & DIR_CHANGED)
         fd->changed = true;
+
+    return EOK;
 }
 
 static void fd_motor_on(floppy_t *fd) {
@@ -217,25 +234,26 @@ static void fd_motor_on(floppy_t *fd) {
         fd->timer = NULL;
     }
 
-    irqrestore(intr);
-
     if (fd->motor != MOTOR_OFF) {
         fd->motor = MOTOR_ON;
+        irqrestore(intr);
         return;
     }
 
     LOGK("fd: motor on\n");
 
-    fd->dor |= 0x10 << fd->drive;
+    fd->dor |= (u8)(0x10 << fd->drive);
     outb(FDC_DOR, fd->dor);
     fd->motor = MOTOR_ON;
-    task_sleep(FDC_MOTOR_WAITING);
+    irqrestore(intr);
+
+    fd_sleep_ms(FDC_MOTOR_WAITING);
 }
 
 static void fd_motor_timeout(timer_t *timer) {
     LOGK("floppy motor off timeout\n");
     floppy_t *fd = timer->arg;
-    fd->dor &= ~(0x10 << fd->drive);
+    fd->dor &= (u8)~(0x10 << fd->drive);
     outb(FDC_DOR, fd->dor);
     fd->motor = MOTOR_OFF;
     fd->timer = NULL;
@@ -257,52 +275,128 @@ static void fd_motor_off(floppy_t *fd) {
     irqrestore(intr);
 }
 
+// 复位 FDC 控制器以终止未完成命令并清除迟到中断源
+static err_t fd_reset(floppy_t *fd) {
+    LOGK("floppy reset...\n");
+    isa_dma_mask(2, false);
+
+    irqsave_t intr = irqsave();
+    completion_reinit(&fd->comp);
+    outb(FDC_DOR, (u8)(fd->dor & ~DOR_NORMAL));
+    irqrestore(intr);
+
+    fd_sleep_ms(1);
+
+    outb(FDC_DOR, fd->dor);
+    err_t ret = completion_wait(&fd->comp, FDC_WAIT_TIMEOUT, NULL);
+    completion_disarm(&fd->comp);
+
+    // 82077AA reset generates 4 drive status change interrupts; drain with SENSEI.
+    for (int i = 0; i < 4; i++) {
+        if (fd_outb(CMD_SENSEI) < EOK)
+            break;
+        if (fd_inb() < EOK)
+            break;
+        if (fd_inb() < EOK)
+            break;
+    }
+
+    fd->ready = false;
+    fd->track = 0xFF;
+    return ret;
+}
+
 // 重新校正，将磁道归零
-static void fd_recalibrate(floppy_t *fd) {
+static err_t fd_recalibrate(floppy_t *fd) {
     LOGK("fd: recalibrate\n");
 
-    fd_outb(CMD_RECALIBRATE);
-    fd_outb(0x00);
+    completion_reinit(&fd->comp);
+    err_t ret = fd_outb(CMD_RECALIBRATE);
+    if (ret == EOK)
+        ret = fd_outb(fd->drive);
+    if (ret < EOK) {
+        completion_disarm(&fd->comp);
+        fd_reset(fd);
+        return ret;
+    }
 
-    assert(fd_wait(fd) == EOK);
+    ret = completion_wait(&fd->comp, FDC_WAIT_TIMEOUT, NULL);
+    if (ret < EOK) {
+        fd_reset(fd);
+        return ret;
+    }
 
-    fd_result(fd, true);
+    ret = fd_result(fd, true);
+    if (ret < EOK) {
+        fd_reset(fd);
+        return ret;
+    }
+    if ((fd->st0 & 0xE0) != 0x20 || fd->track != 0) {
+        LOGK("fd: recalibrate failed, st0 0x%02x track %d\n", fd->st0, fd->track);
+        fd_reset(fd);
+        return -EIO;
+    }
+    return EOK;
 }
 
 // 设置软盘的控制细节
-static void fd_specify(floppy_t *fd) {
+static err_t fd_specify(floppy_t *fd) {
     LOGK("floppy specify...\n");
-    fd_outb(CMD_SPECIFY);
-    fd_outb(0xDF); // SRT = 3ms, HUT = 240ms
-    fd_outb(0x02); // HLT = 16ms, ND = 0
+    err_t ret = fd_outb(CMD_SPECIFY);
+    if (ret == EOK)
+        ret = fd_outb(0xDF); // SRT = 3ms, HUT = 240ms
+    if (ret == EOK)
+        ret = fd_outb(0x02); // HLT = 16ms, ND = 0
+    return ret;
 }
 
 // 寻道
-static void fd_seek(floppy_t *fd, u8 track, u8 head) {
+static err_t fd_seek(floppy_t *fd, u8 track, u8 head) {
     if (fd->track == track)
-        return;
+        return EOK;
 
     LOGK("fd: seek track %d head %d (current %d)\n", track, head, fd->track);
-    fd_outb(CMD_SEEK);
-    fd_outb((unsigned char)((head << 2) | fd->drive));
-    fd_outb(track);
 
-    assert(fd_wait(fd) == EOK);
+    completion_reinit(&fd->comp);
+    err_t ret = fd_outb(CMD_SEEK);
+    if (ret == EOK)
+        ret = fd_outb((u8)((head << 2) | fd->drive));
+    if (ret == EOK)
+        ret = fd_outb(track);
+    if (ret < EOK) {
+        completion_disarm(&fd->comp);
+        fd_reset(fd);
+        return ret;
+    }
 
-    fd_result(fd, true);
+    ret = completion_wait(&fd->comp, FDC_WAIT_TIMEOUT, NULL);
+    if (ret < EOK) {
+        fd_reset(fd);
+        return ret;
+    }
+
+    ret = fd_result(fd, true);
+    if (ret < EOK) {
+        fd_reset(fd);
+        return ret;
+    }
 
     if ((fd->st0 & 0xE0) != 0x20 || fd->track != track) {
-        panic("fd: seek failed, st0 0x%02x, current %d, target %d\n", fd->st0, fd->track, track);
+        LOGK("fd: seek failed, st0 0x%02x, current %d, target %d\n",
+             fd->st0, fd->track, track);
+        fd_reset(fd);
+        return -EIO;
     }
 
     // 休眠 15 毫秒
-    task_sleep(15);
+    fd_sleep_ms(15);
+    return EOK;
 }
 
 static void lba2chs(floppy_t *fd, idx_t lba, u8 *track, u8 *head, u8 *sector) {
-    *track = lba / (fd->heads * fd->sectors);
-    *head = (lba / fd->sectors) % fd->heads;
-    *sector = lba % fd->sectors + 1;
+    *track = (u8)(lba / (fd->heads * fd->sectors));
+    *head = (u8)((lba / fd->sectors) % fd->heads);
+    *sector = (u8)(lba % fd->sectors + 1);
 }
 
 static err_t fd_transfer(floppy_t *fd, bool mode, void *buf, u8 count, idx_t lba) {
@@ -312,23 +406,30 @@ static err_t fd_transfer(floppy_t *fd, bool mode, void *buf, u8 count, idx_t lba
     lba2chs(fd, lba, &track, &head, &sector);
 
     // 当前磁道剩余扇区数
-    u8 remaining = ((fd->sectors + 1 - sector) + fd->sectors * (fd->heads - head - 1));
+    u8 remaining = (u8)((fd->sectors + 1 - sector) + fd->sectors * (fd->heads - head - 1));
 
     // 这个地方确实有问题，可能存在读取内容较少，外层做了兼容；
     if (remaining < count)
         count = remaining;
 
-    if (mode == FD_WRITE)
-        memcpy(fd->buf, buf, count * SECTOR_SIZE);
+    u32 bytes = (u32)count * SECTOR_SIZE;
+    if (bytes == 0 || bytes > DMA_BUF_SIZE)
+        return -EINVAL;
 
-    // Perform seek if necessary
-    fd_seek(fd, track, head);
+    // Perform seek if necessary (DMA channel stays masked while seeking)
+    err_t ret = fd_seek(fd, track, head);
+    if (ret < EOK)
+        return ret;
+
+    // Mask DMA channel before touching the bounce buffer or reprogramming DMA
+    isa_dma_mask(2, false);
+    if (mode == FD_WRITE)
+        memcpy(fd->buf, buf, bytes);
 
     // Program data rate (500K/s)
     outb(FDC_CCR, 0);
 
     // 设置 DMA
-    isa_dma_mask(2, false);
     isa_dma_reset(2);
 
     if (mode == FD_READ)
@@ -338,87 +439,100 @@ static err_t fd_transfer(floppy_t *fd, bool mode, void *buf, u8 count, idx_t lba
 
     // Setup DMA transfer
     isa_dma_addr(2, fd->buf);
-    isa_dma_size(2, (u32)count * SECTOR_SIZE);
+    isa_dma_size(2, bytes);
+
+    // Arm completion before unmasking DMA and issuing the FDC transfer command
+    completion_reinit(&fd->comp);
     isa_dma_mask(2, true);
 
     // 执行读写请求
-    if (mode == FD_READ)
-        fd_outb(CMD_READ);
-    else
-        fd_outb(CMD_WRITE);
+    ret = fd_outb(mode == FD_READ ? CMD_READ : CMD_WRITE);
+    if (ret == EOK) ret = fd_outb((u8)((head << 2) | fd->drive));
+    if (ret == EOK) ret = fd_outb(track);
+    if (ret == EOK) ret = fd_outb(head);
+    if (ret == EOK) ret = fd_outb(sector);
+    if (ret == EOK) ret = fd_outb(0x02); // 512 bytes/sector
+    if (ret == EOK) ret = fd_outb(fd->sectors);
+    if (ret == EOK) ret = fd_outb(fd->gap3);
+    if (ret == EOK) ret = fd_outb(0xFF); // DTL = unused
 
-    fd_outb((u8)((head << 2) | fd->drive));
-    fd_outb(track);
-    fd_outb(head);
-    fd_outb(sector);
-    fd_outb(0x02); // 512 bytes/sector
-    fd_outb(fd->sectors);
-    fd_outb(fd->gap3);
-    fd_outb(0xFF); // DTL = unused
+    if (ret < EOK) {
+        isa_dma_mask(2, false);
+        completion_disarm(&fd->comp);
+        fd_reset(fd);
+        return ret;
+    }
 
-    assert(fd_wait(fd) == EOK); // 等待中断
+    ret = completion_wait(&fd->comp, FDC_WAIT_TIMEOUT, NULL);
 
-    fd_result(fd, false);
+    // Always mask DMA before reading the bounce buffer or releasing the controller
+    isa_dma_mask(2, false);
+
+    if (ret < EOK) {
+        fd_reset(fd);
+        return ret;
+    }
+
+    ret = fd_result(fd, false);
+    if (ret < EOK) {
+        fd_reset(fd);
+        return ret;
+    }
 
     if ((fd->result.st0 & 0xC0) == 0) {
         // Successful transfer
         if (mode == FD_READ)
-            memcpy(buf, fd->buf, count * SECTOR_SIZE);
+            memcpy(buf, fd->buf, bytes);
         return EOK;
     } else {
         LOGK("fd: xfer error, st0 %02X st1 %02X st2 %02X THS=%d/%d/%d\n",
              fd->result.st0, fd->result.st1, fd->result.st2,
              fd->result.track, fd->result.head, fd->result.sector);
+        fd_reset(fd);
         return -EIO;
     }
+}
+
+static err_t fd_rw(floppy_t *fd, bool mode, void *buf, size_t count, idx_t lba) {
+    if (count == 0 || count > 0xFF)
+        return -EINVAL;
+    u32 total = (u32)fd->tracks * fd->heads * fd->sectors;
+    if (lba >= total || count > total - lba)
+        return -EINVAL;
+
+    mutex_lock(&fd->lock);
+
+    fd_motor_on(fd);
+
+    err_t ret = EOK;
+    if (!fd->ready) {
+        ret = fd_setup(fd);
+        if (ret < EOK)
+            goto out;
+    }
+
+    ret = fd_transfer(fd, mode, buf, (u8)count, lba);
+
+out:
+    fd_motor_off(fd);
+    mutex_unlock(&fd->lock);
+    return ret;
 }
 
 static err_t fd_read(void *dev, void *buf, size_t count, idx_t lba, int flags) {
-    floppy_t *fd = dev;
-    if (count == 0 || count > 0xFF)
-        return -EINVAL;
-    assert(count + lba < (u32)fd->tracks * fd->heads * fd->sectors);
-
-    mutex_lock(&fd->lock);
-
-    if (!fd->ready && fd_setup(fd) < EOK) {
-        mutex_unlock(&fd->lock);
-        return -EIO;
-    }
-
-    fd_motor_on(fd);
-
-    int ret = fd_transfer(fd, FD_READ, buf, count, lba);
-
-    fd_motor_off(fd);
-    mutex_unlock(&fd->lock);
-    return ret;
+    (void)flags;
+    return fd_rw((floppy_t *)dev, FD_READ, buf, count, lba);
 }
 
 static err_t fd_write(void *dev, void *buf, size_t count, idx_t lba, int flags) {
-    floppy_t *fd = dev;
-    if (count == 0 || count > 0xFF)
-        return -EINVAL;
-    assert(count + lba < (u32)fd->tracks * fd->heads * fd->sectors);
-
-    mutex_lock(&fd->lock);
-
-    if (!fd->ready && fd_setup(fd) < EOK) {
-        mutex_unlock(&fd->lock);
-        return -EIO;
-    }
-
-    fd_motor_on(fd);
-
-    int ret = fd_transfer(fd, FD_WRITE, buf, count, lba);
-
-    fd_motor_off(fd);
-    mutex_unlock(&fd->lock);
-    return ret;
+    (void)flags;
+    return fd_rw((floppy_t *)dev, FD_WRITE, buf, count, lba);
 }
 
 // 磁盘控制
 static int fd_ioctl(void *dev, int cmd, void *args, int flags) {
+    (void)args;
+    (void)flags;
     floppy_t *fd = dev;
     switch (cmd) {
     case DEV_CMD_SECTOR_START:
@@ -431,16 +545,13 @@ static int fd_ioctl(void *dev, int cmd, void *args, int flags) {
     }
 }
 
-static err_t fd_reset(floppy_t *fd) {
-    LOGK("floppy setup...\n");
-    outb(FDC_DOR, DOR_IRQ | (fd->drive) | (0x10 << fd->drive));
-    // assert(fd_wait(fd) == EOK);
-    return EOK;
-}
-
 static err_t fd_setup(floppy_t *fd) {
-    fd_specify(fd);
-    fd_recalibrate(fd);
+    err_t ret = fd_specify(fd);
+    if (ret < EOK)
+        return ret;
+    ret = fd_recalibrate(fd);
+    if (ret < EOK)
+        return ret;
     fd->ready = true;
     return EOK;
 }
@@ -450,7 +561,7 @@ void floppy_init() {
 
     floppy_t *fd = &floppy;
     fd->type = fd_type();
-    // 主驱动器不存在 
+    // 主驱动器不存在
     if (!fd->type) {
         LOGK("floppy drive not exists...\n");
         return;
@@ -469,9 +580,9 @@ void floppy_init() {
     set_interrupt_mask(IRQ_FLOPPY, true);
 
     mutex_init(&fd->lock);
+    completion_init(&fd->comp);
 
-    fd->waiter = NULL;
-
+    fd->timer = NULL;
     fd->dor = (DOR_IRQ | DOR_NORMAL);
 
     fd->buf = (u8 *)DMA_BUF_ADDR;
@@ -483,6 +594,8 @@ void floppy_init() {
 
     fd->drive = 0;
     fd->track = 0xFF;
+    fd->motor = MOTOR_OFF;
+    fd->changed = 0;
     fd->ready = false;
 
     device_install(

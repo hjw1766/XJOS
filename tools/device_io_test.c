@@ -846,6 +846,11 @@ static bool blk_fail_offset_30 = false;
 static device_t *blk_dev_ptr = NULL;
 static request_t fake_reqs[4];
 
+static int fake_geometry(void *dev, int cmd, void *args, int flags) {
+    int *bounds = dev;
+    return cmd == DEV_CMD_SECTOR_START ? bounds[0] : bounds[1];
+}
+
 static int fake_blk_ioctl(void *dev, int cmd, void *args, int flags) {
     (void)dev; (void)cmd; (void)args; (void)flags;
     return -EINVAL;
@@ -884,6 +889,18 @@ static void test_block_request_queue(void) {
     };
     dev_t d = device_install(DEV_BLOCK, DEV_RAMDISK, (void *)1, "tmd", 0,
                              &fake_blk_ops);
+    int disk[] = {0, 100}, part[] = {70, 20};
+    device_ops_t ops = { .ioctl = fake_geometry, .read = fake_blk_read, .write = fake_blk_read };
+    dev_t parent = device_install(DEV_BLOCK, DEV_IDE_DISK, disk, "disk", 0, &ops);
+    dev_t child = device_install(DEV_BLOCK, DEV_IDE_PART, part, "part", parent, &ops);
+    blk_exec_cnt = 0;
+    CHECK(device_read(child, NULL, 1, 19, 0) == EOK && blk_exec_log[0] == 89);
+    CHECK(device_request(child, NULL, 2, 18, 0, REQ_WRITE) == EOK && blk_exec_log[1] == 88);
+    CHECK(device_write(child, NULL, 2, 19, 0) == -EIO);
+    CHECK(device_request(child, NULL, 1, ~0u, 0, REQ_READ) == -EIO);
+    part[0] = 95;
+    CHECK(device_read(child, NULL, 1, 5, 0) == -EIO);
+    CHECK(blk_exec_cnt == 2 && !device_get(parent)->active_req);
     blk_dev_ptr = device_get(d);
 
     blk_exec_cnt = 0;

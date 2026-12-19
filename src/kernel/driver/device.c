@@ -33,20 +33,38 @@ int device_ioctl(dev_t dev, int cmd, void *args, int flags) {
     return EOF;
 }
 
-// A partition device maps lba 0 to its first sector; the request path adds the
-// partition start, so the direct path (minix_read on a block device) must too.
-static idx_t device_part_start(device_t *device) {
-    if (device->type != DEV_BLOCK || !device->ops.ioctl)
-        return 0;
-
-    int start = device->ops.ioctl(device->ptr, DEV_CMD_SECTOR_START, NULL, 0);
-    return start > 0 ? (idx_t)start : 0;
+// Translate only IDE partitions. Validate the entire interval before I/O
+// or queue insertion, including direct access through a block device inode.
+static err_t device_offset(device_t *dev, idx_t idx, size_t count, idx_t *offset) {
+    *offset = idx;
+    if (dev->type != DEV_BLOCK ||
+        (dev->subtype != DEV_IDE_PART && dev->subtype != DEV_IDE_DISK))
+        return EOK;
+    int start = device_ioctl(dev->dev, DEV_CMD_SECTOR_START, NULL, 0);
+    int size = device_ioctl(dev->dev, DEV_CMD_SECTOR_SIZE, NULL, 0);
+    if (start < 0 || size <= 0 || idx >= (u32)size || count > (u32)size - idx)
+        return -EIO;
+    // The current PIO/DMA command format uses 28-bit LBAs.
+    const u32 limit = 1u << 28;
+    if ((u32)start >= limit || idx >= limit - start || count > limit - start - idx)
+        return -EIO;
+    *offset = (u32)start + idx;
+    if (dev->parent) {
+        int capacity = device_ioctl(dev->parent, DEV_CMD_SECTOR_SIZE, NULL, 0);
+        if (capacity <= 0 || *offset >= (u32)capacity || count > (u32)capacity - *offset)
+            return -EIO;
+    }
+    return EOK;
 }
 
 int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
     device_t *device = device_get(dev);
     if (device->ops.read) {
-        return device->ops.read(device->ptr, buf, count, idx + device_part_start(device), flags);
+        idx_t offset;
+        err_t rc = device_offset(device, idx, count, &offset);
+        if (rc < EOK)
+            return rc;
+        return device->ops.read(device->ptr, buf, count, offset, flags);
     }
 
     LOGK("read of device %d not implemented!!!\n", dev);
@@ -56,7 +74,11 @@ int device_read(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
 int device_write(dev_t dev, void *buf, size_t count, idx_t idx, int flags) {
     device_t *device = device_get(dev);
     if (device->ops.write) {
-        return device->ops.write(device->ptr, buf, count, idx + device_part_start(device), flags);
+        idx_t offset;
+        err_t rc = device_offset(device, idx, count, &offset);
+        if (rc < EOK)
+            return rc;
+        return device->ops.write(device->ptr, buf, count, offset, flags);
     }
 
     LOGK("write of device %d not implemented!!!\n", dev);
@@ -161,7 +183,10 @@ err_t device_request(dev_t dev, void *buf, u8 count, idx_t idx, int flags, u32 t
     device_t *device = device_get(dev);
     assert(device->type == DEV_BLOCK);
 
-    idx_t offset = idx + device_part_start(device);
+    idx_t offset;
+    err_t rc = device_offset(device, idx, count, &offset);
+    if (rc < EOK)
+        return rc;
     // get parent device, /dev/hda1 -> /dev/hda
     if (device->parent)
         device = device_get(device->parent);
